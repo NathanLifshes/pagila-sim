@@ -1,0 +1,27 @@
+name: spike
+description: "Baseline traffic interrupted by an intense write-heavy burst to trigger checkpoints, WAL spikes, and contention."
+mode: spike
+duration_seconds: 150
+workers: 6
+think_time_ms: 40
+distribution: skewed
+zipf_exponent: 1.3
+weights:
+  browse_films: 40
+  check_inventory: 20
+  checkout: 25
+  return_rental: 10
+  update_customer: 5
+phases:
+  - name: baseline_pre
+    duration_seconds: 45
+    workers: 6
+    think_time_ms: 40
+  - name: traffic_spike
+    duration_seconds: 45
+    workers: 32
+    think_time_ms: 0
+  - name: recovery
+    duration_seconds: 60
+    workers: 6
+    think_time_ms: 40

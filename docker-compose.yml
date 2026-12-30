@@ -1,0 +1,22 @@
+services:
+  pagila-sim:
+    build: .
+    container_name: pagila-sim
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SIM_PROFILES_DIR: /app/profiles
+      SIM_EXPORTS_DIR: /app/exports
+    ports:
+      - "127.0.0.1:${SIM_PORT:-8080}:8080"
+    volumes:
+      - ./profiles:/app/profiles:ro
+      - ./exports:/app/exports
+    networks:
+      - pg_lab
+
+networks:
+  pg_lab:
+    external: true
+    name: ${PG_LAB_NETWORK:-pg-lab_default}

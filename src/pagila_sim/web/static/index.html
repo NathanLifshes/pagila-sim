@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pagila Workload Simulator — PostgreSQL 18 DBA Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+          <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>Pagila Workload Simulator</h1>
+        <div class="subtitle" id="dbMeta">Connecting to PostgreSQL...</div>
+      </div>
+    </div>
+
+    <nav class="screen-switcher" aria-label="Dashboard screens">
+      <button class="screen-btn active" id="navOltpBtn" data-screen="oltpScreen" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+        Renting OLTP
+      </button>
+      <button class="screen-btn" id="navCatalogBtn" data-screen="catalogScreen" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
+        Catalog ETL
+        <span class="nav-dot hidden" id="navCatalogDot" aria-hidden="true"></span>
+      </button>
+    </nav>
+
+    <div class="topbar-badges">
+      <span class="pill pill-muted" id="schemaBadge">Schema: Checking...</span>
+      <button class="btn btn-accent hidden" id="initSchemaBtn">Initialize workload_sim</button>
+      <span class="pill pill-idle" id="engineStatus">IDLE</span>
+      <span class="pill pill-phase" id="phaseBadge">Phase: idle</span>
+    </div>
+  </header>
+
+  <div id="alertBanner" class="banner hidden"></div>
+
+  <!-- SCREEN 1: RENTING OLTP WORKLOAD -->
+  <main class="layout screen-view active" id="oltpScreen">
+    <!-- Left Column: Launch & Live Controls -->
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-header">
+          <h2 class="section-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+            Start New Run
+          </h2>
+        </div>
+        <div class="form-grid">
+          <label>
+            Profile
+            <select id="profileSelect"></select>
+          </label>
+          <label>
+            Run Label (for comparisons)
+            <input id="runLabel" type="text" placeholder="e.g. baseline, after-idx" />
+          </label>
+          <div class="row-2">
+            <label>
+              Workers
+              <input id="startWorkers" type="number" min="1" max="64" value="8" />
+            </label>
+            <label>
+              Duration (s, 0=manual)
+              <input id="startDuration" type="number" min="0" max="86400" value="120" />
+            </label>
+          </div>
+          <div class="row-2">
+            <label>
+              Think Time (ms)
+              <input id="startThinkMs" type="number" min="0" max="10000" value="40" />
+            </label>
+            <label>
+              Distribution
+              <select id="startDistribution">
+                <option value="skewed">Skewed (Zipfian)</option>
+                <option value="uniform">Uniform</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="startBtn">Start Run</button>
+          <button class="btn btn-warn" id="pauseBtn" disabled>Pause</button>
+          <button class="btn btn-danger" id="stopBtn" disabled>Stop</button>
+        </div>
+      </section>
+
+      <section class="card" id="liveControlsCard">
+        <div class="card-header">
+          <h2 class="section-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
+            Live Load Controls
+          </h2>
+          <span class="hint">Active while running</span>
+        </div>
+
+        <label class="slider-label">
+          <span>Active Workers <strong class="mono-val" id="liveWorkersVal">8</strong></span>
+          <input id="liveWorkers" type="range" min="1" max="64" value="8" />
+        </label>
+
+        <label class="slider-label">
+          <span>Think Time (ms) <strong class="mono-val" id="liveThinkVal">40</strong></span>
+          <input id="liveThink" type="range" min="0" max="500" step="5" value="40" />
+        </label>
+
+        <label>
+          Access Distribution
+          <select id="liveDistribution">
+            <option value="skewed">Skewed (Zipfian Hotspots)</option>
+            <option value="uniform">Uniform Random</option>
+          </select>
+        </label>
+
+        <div class="weights-box">
+          <div class="weights-header">
+            <span class="weights-title">Operation Weights</span>
+            <span class="weights-total" id="weightsTotal">Total: 100</span>
+          </div>
+          <div class="weights-grid">
+            <label><span class="weight-name">browse_films</span><input id="w_browse_films" type="number" min="0" value="45" /></label>
+            <label><span class="weight-name">check_inventory</span><input id="w_check_inventory" type="number" min="0" value="25" /></label>
+            <label><span class="weight-name">checkout</span><input id="w_checkout" type="number" min="0" value="15" /></label>
+            <label><span class="weight-name">return_rental</span><input id="w_return_rental" type="number" min="0" value="10" /></label>
+            <label class="weight-span"><span class="weight-name">update_customer</span><input id="w_update_customer" type="number" min="0" value="5" /></label>
+          </div>
+        </div>
+
+        <button class="btn btn-accent full-width" id="applyLiveBtn" disabled>Apply Live Changes</button>
+
+        <div class="divider"></div>
+        <h3 class="subsection-title">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+          On-Demand Burst / Spike
+        </h3>
+        <div class="row-2">
+          <label>
+            Spike Workers
+            <input id="spikeWorkers" type="number" min="2" max="64" value="24" />
+          </label>
+          <label>
+            Duration (s)
+            <input id="spikeDuration" type="number" min="5" max="120" value="20" />
+          </label>
+        </div>
+        <button class="btn btn-warn full-width" id="spikeBtn" disabled>Trigger Spike</button>
+      </section>
+
+      <section class="card">
+        <h2 class="section-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
+          Payment Partitions
+        </h2>
+        <p class="hint partition-hint">No auto-DDL: checkout inserts with real <code>clock_timestamp()</code> so missing current-month partitions fail fast.</p>
+        <div id="partitionsList" class="partitions-list">Loading...</div>
+      </section>
+    </aside>
+
+    <!-- Right Column: KPIs, Live Charts, DBA Inspector -->
+    <section class="main-content">
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-tps">
+          <div class="kpi-label">Live TPS</div>
+          <div class="kpi-value" id="kpiTps">0.0</div>
+          <div class="kpi-sub" id="kpiTotalOps">Total: 0 ops</div>
+        </div>
+        <div class="kpi-card kpi-latency">
+          <div class="kpi-label">Latency p50 / p95 / p99</div>
+          <div class="kpi-value small" id="kpiLatency">- / - / - ms</div>
+          <div class="kpi-sub" id="kpiElapsed">Elapsed: 0s</div>
+        </div>
+        <div class="kpi-card kpi-workers">
+          <div class="kpi-label">Active Workers / Sessions</div>
+          <div class="kpi-value" id="kpiWorkers">0</div>
+          <div class="kpi-sub" id="kpiSessions">PG active: 0 | waiting: 0</div>
+        </div>
+        <div class="kpi-card kpi-wal">
+          <div class="kpi-label">WAL Generated</div>
+          <div class="kpi-value" id="kpiWal">0 B</div>
+          <div class="kpi-sub" id="kpiWalRate">0 KB/s</div>
+        </div>
+        <div class="kpi-card kpi-cache">
+          <div class="kpi-label">Buffer Cache Hit</div>
+          <div class="kpi-value" id="kpiCacheHit">-</div>
+          <div class="kpi-sub" id="kpiBlksRead">Disk reads: 0 blks</div>
+        </div>
+        <div class="kpi-card kpi-errors">
+          <div class="kpi-label">Errors / Inserted Rows</div>
+          <div class="kpi-value" id="kpiErrors">0</div>
+          <div class="kpi-sub" id="kpiInserted">Rentals: 0 | Payments: 0</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card chart-card">
+          <h3>Throughput (TPS) &amp; Active Workers</h3>
+          <div class="chart-wrap"><canvas id="tpsChart"></canvas></div>
+        </div>
+        <div class="card chart-card">
+          <h3>Latency Percentiles (ms) &amp; WAL (KB/s)</h3>
+          <div class="chart-wrap"><canvas id="latencyChart"></canvas></div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="opsTab" data-tab-group="oltp" role="tab">Operations &amp; Errors</button>
+          <button class="tab" data-tab="pgTab" data-tab-group="oltp" role="tab">Postgres Internals &amp; pg_stat_statements</button>
+          <button class="tab" data-tab="historyTab" data-tab-group="oltp" role="tab">Run History &amp; Compare</button>
+        </div>
+
+        <!-- Tab 1: Operations & Errors -->
+        <div class="tab-panel active" data-tab-group="oltp" id="opsTab">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Operation</th>
+                  <th class="num">Count</th>
+                  <th class="num">Errors</th>
+                  <th class="num">Avg (ms)</th>
+                  <th class="num">p50 (ms)</th>
+                  <th class="num">p95 (ms)</th>
+                  <th class="num">p99 (ms)</th>
+                  <th class="num">Max (ms)</th>
+                </tr>
+              </thead>
+              <tbody id="opsTableBody">
+                <tr><td colspan="8" class="empty">Start a workload run to see live per-operation metrics.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3 class="mt-16">Recent PostgreSQL Errors</h3>
+          <div id="errorsFeed" class="errors-feed">
+            <div class="empty">No errors recorded.</div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Postgres Internals -->
+        <div class="tab-panel" data-tab-group="oltp" id="pgTab">
+          <h3>Core Pagila Table Activity (Run Delta / Live Tuples)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Table</th>
+                  <th class="num">Seq Scan</th>
+                  <th class="num">Idx Scan</th>
+                  <th class="num">Ins</th>
+                  <th class="num">Upd</th>
+                  <th class="num">HOT Upd</th>
+                  <th class="num">Live Tuples</th>
+                  <th class="num">Dead Tuples</th>
+                  <th class="num">Autovacuum</th>
+                </tr>
+              </thead>
+              <tbody id="pgTablesBody">
+                <tr><td colspan="9" class="empty">Waiting for telemetry snapshot...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 class="mt-16">Top Queries (pg_stat_statements)</h3>
+          <div id="pgssHint" class="hint mb-8"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">Calls</th>
+                  <th class="num">Total (ms)</th>
+                  <th class="num">Mean (ms)</th>
+                  <th class="num">Rows</th>
+                  <th class="num">Shared Hit / Read</th>
+                  <th>SQL Query</th>
+                </tr>
+              </thead>
+              <tbody id="pgssBody">
+                <tr><td colspan="6" class="empty">Waiting for pg_stat_statements...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 3: Run History & Compare -->
+        <div class="tab-panel" data-tab-group="oltp" id="historyTab">
+          <div class="compare-bar">
+            <label>Baseline Run A <select id="compareRunA"></select></label>
+            <label>Compare Run B <select id="compareRunB"></select></label>
+            <button class="btn btn-accent" id="compareBtn">Compare Runs</button>
+            <button class="btn btn-secondary" id="refreshRunsBtn">Refresh</button>
+          </div>
+          <div id="compareResult" class="compare-box hidden"></div>
+
+          <div class="table-wrap mt-16">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">ID</th>
+                  <th>Label</th>
+                  <th>Profile</th>
+                  <th>Status</th>
+                  <th class="num">Dur (s)</th>
+                  <th class="num">Avg TPS</th>
+                  <th class="num">p95 (ms)</th>
+                  <th class="num">Errors</th>
+                  <th class="num">WAL</th>
+                  <th class="num">Rentals / Payments</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="runsTableBody">
+                <tr><td colspan="11" class="empty">No runs recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- SCREEN 2: DEDICATED CATALOG ETL COCKPIT (/catalog) -->
+  <main class="layout screen-view hidden" id="catalogScreen">
+    <!-- Left Sidebar: ETL Controls & Pipeline Status -->
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-header">
+          <h2 class="section-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            Configure Catalog ETL
+          </h2>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            Source
+            <select id="etlSource">
+              <option value="tmdb">TMDB API (Best Quality)</option>
+              <option value="wikidata">Wikidata SPARQL (No Key Needed)</option>
+            </select>
+          </label>
+          <div class="row-2">
+            <label>
+              Film Count
+              <input id="etlCount" type="number" min="1" max="5000" value="50" />
+            </label>
+            <label>
+              Max Actors / Film
+              <input id="etlMaxActors" type="number" min="1" max="30" value="8" />
+            </label>
+          </div>
+          <div class="row-2">
+            <label>
+              Year From
+              <input id="etlYearFrom" type="number" min="1901" max="2155" value="2020" />
+            </label>
+            <label>
+              Year To
+              <input id="etlYearTo" type="number" min="1901" max="2155" value="2026" />
+            </label>
+          </div>
+          <div class="row-2">
+            <label>
+              Copies / Store
+              <input id="etlCopies" type="number" min="1" max="20" value="2" />
+            </label>
+            <label>
+              Parallel Load Workers
+              <input id="etlLoadWorkers" type="number" min="1" max="16" value="4" />
+            </label>
+          </div>
+        </div>
+
+        <div class="etl-sidebar-actions">
+          <button class="btn btn-primary full-width" id="etlFetchAndLoadBtn">Fetch &amp; Load to Production</button>
+          <button class="btn btn-accent full-width" id="etlStageOnlyBtn">Fetch to Staging Only</button>
+          <div class="row-2">
+            <button class="btn btn-secondary" id="etlPromoteBtn">Load Staged</button>
+            <button class="btn btn-danger" id="etlCancelBtn" disabled>Cancel</button>
+          </div>
+          <button class="btn btn-secondary full-width" id="etlRefreshBtn">Refresh Telemetry</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="section-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+            Pipeline &amp; Queue Status
+          </h2>
+          <span class="pill pill-idle" id="etlStatusBadge">IDLE</span>
+        </div>
+
+        <div class="pipeline-badges">
+          <span class="pill pill-muted" id="tmdbKeyBadge">TMDB Key: Checking...</span>
+          <span class="pill pill-ok" id="stagedQueueBadge">Pending Staged: 0</span>
+        </div>
+
+        <div class="pipeline-steps">
+          <div class="pipeline-step">
+            <span class="step-num">1</span>
+            <div>
+              <div class="step-title">Extract &amp; Stage (COPY)</div>
+              <div class="step-desc">Web API &rarr; <code>workload_sim.catalog_staging</code></div>
+            </div>
+          </div>
+          <div class="pipeline-step">
+            <span class="step-num">2</span>
+            <div>
+              <div class="step-title">Bulk Actor Dedup &amp; Promote</div>
+              <div class="step-desc"><code>pagila-sim:catalog</code> pool &rarr; <code>film</code>, <code>actor</code>, <code>film_actor</code>, <code>film_category</code>, <code>inventory</code></div>
+            </div>
+          </div>
+        </div>
+
+        <p class="hint mt-16" id="etlApiLimitHint">Waiting for batch...</p>
+      </section>
+    </aside>
+
+    <!-- Right Main Content: 6 KPIs, 2 Live Charts, Tabbed Inspector -->
+    <section class="main-content">
+      <div id="etlErrorBox" class="banner etl-banner hidden"></div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-workers">
+          <div class="kpi-label">Phase 1: Staged</div>
+          <div class="kpi-value small" id="etlStagedStat">0 / 0</div>
+          <div class="kpi-sub" id="etlStageRate">0.0s (0.0 films/s)</div>
+        </div>
+        <div class="kpi-card kpi-tps">
+          <div class="kpi-label">Phase 2: Films Loaded</div>
+          <div class="kpi-value small" id="etlLoadedFilmsStat">0 films</div>
+          <div class="kpi-sub" id="etlLoadRate">0.0s (0.0 films/s)</div>
+        </div>
+        <div class="kpi-card kpi-cache">
+          <div class="kpi-label">Related Rows Created</div>
+          <div class="kpi-value small" id="etlRelatedStat">0 actors / 0 inv</div>
+          <div class="kpi-sub" id="etlLinksStat">film_actor: 0 | film_cat: 0</div>
+        </div>
+        <div class="kpi-card kpi-wal">
+          <div class="kpi-label">Load WAL Generated</div>
+          <div class="kpi-value" id="etlWalStat">0 B</div>
+          <div class="kpi-sub" id="etlWalRateStat">0.0 KB/s</div>
+        </div>
+        <div class="kpi-card kpi-latency">
+          <div class="kpi-label">Active Catalog Workers</div>
+          <div class="kpi-value" id="etlWorkersStat">0</div>
+          <div class="kpi-sub" id="etlSessionsStat">PG catalog: 0 | waiting: 0</div>
+        </div>
+        <div class="kpi-card kpi-errors">
+          <div class="kpi-label">Buffer Cache Hit</div>
+          <div class="kpi-value" id="etlCacheHitStat">-</div>
+          <div class="kpi-sub" id="etlBlksReadStat">Disk reads: 0 blks</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card chart-card">
+          <h3>ETL Throughput — Stage &amp; Load (films/s) + Rows/s</h3>
+          <div class="chart-wrap"><canvas id="etlThroughputChart"></canvas></div>
+        </div>
+        <div class="card chart-card">
+          <h3>Postgres Load Impact — WAL (KB/s) &amp; Catalog Workers</h3>
+          <div class="chart-wrap"><canvas id="etlPgImpactChart"></canvas></div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="catFeedTab" data-tab-group="catalog" role="tab">Live Feed &amp; Titles</button>
+          <button class="tab" data-tab="catPgTab" data-tab-group="catalog" role="tab">Catalog Postgres Internals &amp; pg_stat_statements</button>
+          <button class="tab" data-tab="catHistoryTab" data-tab-group="catalog" role="tab">Batch History &amp; Compare</button>
+        </div>
+
+        <!-- Catalog Tab 1: Live Feed & Row Breakdown -->
+        <div class="tab-panel active" data-tab-group="catalog" id="catFeedTab">
+          <h3>Recent Imported / Staged Titles</h3>
+          <div id="etlRecentTitles" class="recent-titles">
+            <div class="empty">No catalog activity yet.</div>
+          </div>
+
+          <h3 class="mt-16">Current Batch Target Table Breakdown</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Target Table</th>
+                  <th>Phase</th>
+                  <th class="num">Rows Written</th>
+                </tr>
+              </thead>
+              <tbody id="catRowBreakdownBody">
+                <tr><td colspan="3" class="empty">Launch a batch to see live row counts across staging and production tables.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Catalog Tab 2: Catalog Postgres Internals -->
+        <div class="tab-panel" data-tab-group="catalog" id="catPgTab">
+          <h3>Catalog &amp; Staging Table Stats (Batch Delta / Live Size)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Table</th>
+                  <th class="num">Seq Scan</th>
+                  <th class="num">Idx Scan</th>
+                  <th class="num">Ins</th>
+                  <th class="num">Upd</th>
+                  <th class="num">Live Tuples</th>
+                  <th class="num">Dead Tuples</th>
+                  <th class="num">Size</th>
+                </tr>
+              </thead>
+              <tbody id="catPgTablesBody">
+                <tr><td colspan="8" class="empty">Waiting for catalog telemetry snapshot...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 class="mt-16">Catalog SQL Queries (pg_stat_statements)</h3>
+          <div id="catPgssHint" class="hint mb-8"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">Calls</th>
+                  <th class="num">Total (ms)</th>
+                  <th class="num">Mean (ms)</th>
+                  <th class="num">Rows</th>
+                  <th class="num">Shared Hit / Read</th>
+                  <th>SQL Query</th>
+                </tr>
+              </thead>
+              <tbody id="catPgssBody">
+                <tr><td colspan="6" class="empty">Waiting for pg_stat_statements...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Catalog Tab 3: Batch History & Compare -->
+        <div class="tab-panel" data-tab-group="catalog" id="catHistoryTab">
+          <div class="compare-bar">
+            <label>Baseline Batch A <select id="compareBatchA"></select></label>
+            <label>Compare Batch B <select id="compareBatchB"></select></label>
+            <button class="btn btn-accent" id="compareBatchBtn">Compare Batches</button>
+            <button class="btn btn-secondary" id="refreshBatchesBtn">Refresh</button>
+          </div>
+          <div id="batchCompareResult" class="compare-box hidden"></div>
+
+          <div class="table-wrap mt-16">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">ID</th>
+                  <th>Source</th>
+                  <th>Years</th>
+                  <th>Status</th>
+                  <th class="num">Req / Staged</th>
+                  <th class="num">Films / Actors / Inv</th>
+                  <th class="num">Stage (s)</th>
+                  <th class="num">Load (s)</th>
+                  <th class="num">WAL</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="catalogBatchesBody">
+                <tr><td colspan="10" class="empty">No catalog batches yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

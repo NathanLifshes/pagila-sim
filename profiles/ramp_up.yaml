@@ -1,0 +1,31 @@
+name: ramp_up
+description: "Stepwise concurrency ramp-up to observe latency inflection points, lock waits, and WAL growth."
+mode: ramp_up
+duration_seconds: 180
+workers: 2
+think_time_ms: 25
+distribution: skewed
+zipf_exponent: 1.2
+weights:
+  browse_films: 40
+  check_inventory: 25
+  checkout: 20
+  return_rental: 10
+  update_customer: 5
+phases:
+  - name: warmup
+    duration_seconds: 30
+    workers: 2
+    think_time_ms: 50
+  - name: moderate
+    duration_seconds: 50
+    workers: 8
+    think_time_ms: 25
+  - name: busy
+    duration_seconds: 50
+    workers: 16
+    think_time_ms: 10
+  - name: peak
+    duration_seconds: 50
+    workers: 28
+    think_time_ms: 0

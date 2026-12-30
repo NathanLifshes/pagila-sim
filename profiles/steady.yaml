@@ -1,0 +1,14 @@
+name: steady
+description: "Realistic steady-state OLTP mix (80% reads / 20% writes) with Zipfian hotspots."
+mode: steady
+duration_seconds: 120
+workers: 8
+think_time_ms: 40
+distribution: skewed
+zipf_exponent: 1.15
+weights:
+  browse_films: 45
+  check_inventory: 25
+  checkout: 15
+  return_rental: 10
+  update_customer: 5
