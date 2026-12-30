@@ -415,6 +415,12 @@ def compare(
     summary_tbl.add_row("p95 Latency (ms)", _fmt_num(sd["p95_a_ms"]), _fmt_num(sd["p95_b_ms"]), _fmt_pct(sd["p95_pct"], lower_is_better=True))
     summary_tbl.add_row("p99 Latency (ms)", _fmt_num(sd["p99_a_ms"]), _fmt_num(sd["p99_b_ms"]), _fmt_pct(sd["p99_pct"], lower_is_better=True))
     summary_tbl.add_row("WAL Generated", _fmt_bytes(sd["wal_bytes_a"]), _fmt_bytes(sd["wal_bytes_b"]), _fmt_pct(sd["wal_bytes_pct"], lower_is_better=True))
+    if sd.get("wal_fpi_a") is not None or sd.get("wal_fpi_b") is not None:
+        summary_tbl.add_row("WAL FPI", _fmt_num(sd.get("wal_fpi_a")), _fmt_num(sd.get("wal_fpi_b")), _fmt_pct(sd.get("wal_fpi_pct"), lower_is_better=True))
+    if sd.get("wal_records_a") is not None or sd.get("wal_records_b") is not None:
+        summary_tbl.add_row("WAL Records", _fmt_num(sd.get("wal_records_a")), _fmt_num(sd.get("wal_records_b")), _fmt_pct(sd.get("wal_records_pct"), lower_is_better=True))
+    if sd.get("cluster_wal_bytes_a") is not None or sd.get("cluster_wal_bytes_b") is not None:
+        summary_tbl.add_row("Cluster WAL", _fmt_bytes(sd.get("cluster_wal_bytes_a")), _fmt_bytes(sd.get("cluster_wal_bytes_b")), _fmt_pct(sd.get("cluster_wal_bytes_pct"), lower_is_better=True))
     summary_tbl.add_row("Cache Hit Ratio", _fmt_num(sd["cache_hit_ratio_a"], "%"), _fmt_num(sd["cache_hit_ratio_b"], "%"), "-")
     console.print(summary_tbl)
 

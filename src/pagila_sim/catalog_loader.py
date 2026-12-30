@@ -24,6 +24,8 @@ from pagila_sim.config import CatalogImportRequest, CatalogLoadRequest, Settings
 from pagila_sim.db import DatabasePools
 from pagila_sim.schema import count_pending_staged, is_catalog_schema_initialized
 from pagila_sim.telemetry import (
+    BackendWalTracker,
+    collect_backend_wal,
     collect_catalog_pg_snapshot,
     compute_catalog_pg_delta,
     parse_lsn,
@@ -90,6 +92,11 @@ class CatalogETLManager:
         self.stage_seconds: float = 0.0
         self.load_seconds: float = 0.0
         self.load_wal_bytes: int | None = None
+        self.load_wal_records: int | None = None
+        self.load_wal_fpi: int | None = None
+        self.load_wal_buffers_full: int | None = None
+        self.cluster_load_wal_bytes: int | None = None
+        self.wal_source: str = "cluster_lsn"
         self.error_message: str | None = None
         self.hit_api_limit: bool = False
         self.recent_titles: deque[dict[str, Any]] = deque(maxlen=12)
@@ -100,6 +107,9 @@ class CatalogETLManager:
         self.pg_delta: dict[str, Any] = {}
         self.wal_bytes_per_sec: float | None = None
         self.active_load_workers: int = 0
+        self._job_wal_tracker = BackendWalTracker()
+        self._phase2_wal_tracker = BackendWalTracker()
+        self._phase2_active: bool = False
         self.history_series: deque[dict[str, Any]] = deque(maxlen=180)
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._telemetry_task: asyncio.Task[None] | None = None
@@ -170,6 +180,11 @@ class CatalogETLManager:
         self.stage_seconds = 0.0
         self.load_seconds = 0.0
         self.load_wal_bytes = None
+        self.load_wal_records = None
+        self.load_wal_fpi = None
+        self.load_wal_buffers_full = None
+        self.cluster_load_wal_bytes = None
+        self.wal_source = "cluster_lsn"
         self.error_message = None
         self.hit_api_limit = False
         self.recent_titles.clear()
@@ -178,6 +193,9 @@ class CatalogETLManager:
         self.pg_delta = {}
         self.wal_bytes_per_sec = None
         self.active_load_workers = 0
+        self._job_wal_tracker.reset()
+        self._phase2_wal_tracker.reset()
+        self._phase2_active = False
         self._job_started_monotonic = time.monotonic()
         self._prev_sample_time = self._job_started_monotonic
         self._prev_wal_bytes = None
@@ -363,6 +381,7 @@ class CatalogETLManager:
             self.pg_before = snap
             self.pg_latest = snap
             self.pg_delta = {}
+            self._job_wal_tracker.seed(snap.get("backend_wal"))
             self._prev_wal_bytes = (snap.get("wal") or {}).get("lsn_bytes")
             self._prev_sample_time = time.monotonic()
         except Exception:
@@ -377,14 +396,15 @@ class CatalogETLManager:
             self._telemetry_task.cancel()
             await asyncio.gather(self._telemetry_task, return_exceptions=True)
             self._telemetry_task = None
+        snap = None
         try:
+            await asyncio.sleep(0.03)
             async with self.pools.telemetry_pool.connection() as conn:
                 snap = await collect_catalog_pg_snapshot(conn)
             self.pg_latest = snap
-            self.pg_delta = compute_catalog_pg_delta(self.pg_before, snap)
         except Exception:
             pass
-        self._record_series_point()
+        self._record_series_point(snap)
         self.wal_bytes_per_sec = 0.0
         self._broadcast(self.get_state())
 
@@ -400,7 +420,13 @@ class CatalogETLManager:
 
         if snap is not None:
             lsn_bytes = (snap.get("wal") or {}).get("lsn_bytes")
-            if (
+            backend_wal = snap.get("backend_wal")
+            if backend_wal and backend_wal.get("available"):
+                tick_wal = self._job_wal_tracker.update(backend_wal)
+                if self._phase2_active:
+                    self._phase2_wal_tracker.update(backend_wal)
+                self.wal_bytes_per_sec = round(tick_wal["wal_bytes"] / dt, 1)
+            elif (
                 lsn_bytes is not None
                 and self._prev_wal_bytes is not None
                 and now > (self._prev_sample_time or now)
@@ -408,6 +434,11 @@ class CatalogETLManager:
                 delta_wal = max(0, lsn_bytes - self._prev_wal_bytes)
                 self.wal_bytes_per_sec = round(delta_wal / dt, 1)
             self._prev_wal_bytes = lsn_bytes
+            self.pg_delta = compute_catalog_pg_delta(
+                self.pg_before,
+                snap,
+                backend_wal_totals=self._job_wal_tracker.totals(),
+            )
 
         self._prev_sample_time = now
         self._prev_staged = self.staged_count
@@ -435,7 +466,6 @@ class CatalogETLManager:
                     async with self.pools.telemetry_pool.connection() as conn:
                         snap = await collect_catalog_pg_snapshot(conn)
                     self.pg_latest = snap
-                    self.pg_delta = compute_catalog_pg_delta(self.pg_before, snap)
                 except Exception:
                     pass
 
@@ -579,6 +609,9 @@ class CatalogETLManager:
 
         async with self.pools.telemetry_pool.connection() as conn:
             wal_before = await _read_wal_lsn_bytes(conn)
+            phase2_seed = await collect_backend_wal(conn, "pagila-sim:catalog")
+        self._phase2_wal_tracker.seed(phase2_seed)
+        self._phase2_active = True
 
         # Fetch pending staged rows & Pagila reference tables
         async with self.pools.catalog_pool.connection() as conn:
@@ -882,14 +915,33 @@ class CatalogETLManager:
             self.active_load_workers = 0
 
         self.load_seconds = round(time.perf_counter() - t_load, 3)
+        await asyncio.sleep(0.03)
         async with self.pools.telemetry_pool.connection() as conn:
             wal_after = await _read_wal_lsn_bytes(conn)
+            phase2_end = await collect_backend_wal(conn, "pagila-sim:catalog")
 
-        self.load_wal_bytes = (
+        self._phase2_active = False
+        self._phase2_wal_tracker.update(phase2_end)
+
+        cluster_wal = (
             max(0, wal_after - wal_before)
             if wal_before is not None and wal_after is not None
             else None
         )
+        self.cluster_load_wal_bytes = cluster_wal
+        if self._phase2_wal_tracker.available:
+            t = self._phase2_wal_tracker.totals()
+            self.load_wal_bytes = int(t["wal_bytes"])
+            self.load_wal_records = int(t["wal_records"])
+            self.load_wal_fpi = int(t["wal_fpi"])
+            self.load_wal_buffers_full = int(t["wal_buffers_full"])
+            self.wal_source = "backend"
+        else:
+            self.load_wal_bytes = cluster_wal
+            self.load_wal_records = None
+            self.load_wal_fpi = None
+            self.load_wal_buffers_full = None
+            self.wal_source = "cluster_lsn"
 
         final_status = "cancelled" if self._cancel_event.is_set() else "completed"
         affected_batches = set(per_batch_stats.keys())
@@ -921,6 +973,11 @@ class CatalogETLManager:
                                 loaded_inventory = loaded_inventory + %s,
                                 load_seconds = COALESCE(load_seconds, 0) + %s,
                                 load_wal_bytes = COALESCE(load_wal_bytes, 0) + %s,
+                                load_wal_records = CASE WHEN %s IS NULL THEN load_wal_records ELSE COALESCE(load_wal_records, 0) + %s END,
+                                load_wal_fpi = CASE WHEN %s IS NULL THEN load_wal_fpi ELSE COALESCE(load_wal_fpi, 0) + %s END,
+                                load_wal_buffers_full = CASE WHEN %s IS NULL THEN load_wal_buffers_full ELSE COALESCE(load_wal_buffers_full, 0) + %s END,
+                                cluster_load_wal_bytes = CASE WHEN %s IS NULL THEN cluster_load_wal_bytes ELSE COALESCE(cluster_load_wal_bytes, 0) + %s END,
+                                wal_source = %s,
                                 ended_at = clock_timestamp()
                             WHERE batch_id = %s
                             """,
@@ -933,6 +990,15 @@ class CatalogETLManager:
                                 bs["inventory"],
                                 self.load_seconds,
                                 self.load_wal_bytes or 0,
+                                self.load_wal_records,
+                                self.load_wal_records or 0,
+                                self.load_wal_fpi,
+                                self.load_wal_fpi or 0,
+                                self.load_wal_buffers_full,
+                                self.load_wal_buffers_full or 0,
+                                self.cluster_load_wal_bytes,
+                                self.cluster_load_wal_bytes or 0,
+                                self.wal_source,
                                 bid,
                             ),
                         )
@@ -975,6 +1041,11 @@ class CatalogETLManager:
             "stage_rate": stage_rate,
             "load_rate": load_rate,
             "load_wal_bytes": self.load_wal_bytes,
+            "load_wal_records": self.load_wal_records,
+            "load_wal_fpi": self.load_wal_fpi,
+            "load_wal_buffers_full": self.load_wal_buffers_full,
+            "cluster_load_wal_bytes": self.cluster_load_wal_bytes,
+            "wal_source": self.wal_source,
             "hit_api_limit": self.hit_api_limit,
             "error_message": self.error_message,
             "recent_titles": list(self.recent_titles),

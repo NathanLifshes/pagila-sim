@@ -27,6 +27,153 @@ def compute_cache_hit_ratio(blks_hit: int, blks_read: int) -> float | None:
     return round((blks_hit / total) * 100.0, 2)
 
 
+class BackendWalTracker:
+    """Tracks monotonic per-backend WAL deltas keyed by (pid, stats_reset).
+
+    Uses PostgreSQL 18's pg_stat_get_backend_wal(pid) snapshots so closed,
+    recycled, or stats-reset pool connections never produce negative or
+    undercounted WAL totals.
+    """
+
+    def __init__(self) -> None:
+        self.available: bool = False
+        self.wal_bytes: int = 0
+        self.wal_records: int = 0
+        self.wal_fpi: int = 0
+        self.wal_buffers_full: int = 0
+        self._last_seen: dict[tuple[int, str], tuple[int, int, int, int]] = {}
+
+    def reset(self) -> None:
+        self.available = False
+        self.wal_bytes = 0
+        self.wal_records = 0
+        self.wal_fpi = 0
+        self.wal_buffers_full = 0
+        self._last_seen.clear()
+
+    def seed(self, backend_wal: dict[str, Any] | None) -> None:
+        """Seed baseline counters from warm pool connections without counting old WAL."""
+        self.reset()
+        if not backend_wal or not backend_wal.get("available"):
+            return
+        self.available = True
+        for row in backend_wal.get("backends") or []:
+            key = (int(row["pid"]), str(row.get("stats_reset") or ""))
+            self._last_seen[key] = (
+                int(row.get("wal_bytes") or 0),
+                int(row.get("wal_records") or 0),
+                int(row.get("wal_fpi") or 0),
+                int(row.get("wal_buffers_full") or 0),
+            )
+
+    def update(self, backend_wal: dict[str, Any] | None) -> dict[str, int]:
+        """Accumulate monotonic deltas since the previous snapshot and return this tick's delta."""
+        tick_bytes = 0
+        tick_records = 0
+        tick_fpi = 0
+        tick_buf_full = 0
+
+        if not backend_wal or not backend_wal.get("available"):
+            return {
+                "wal_bytes": 0,
+                "wal_records": 0,
+                "wal_fpi": 0,
+                "wal_buffers_full": 0,
+            }
+
+        self.available = True
+        for row in backend_wal.get("backends") or []:
+            key = (int(row["pid"]), str(row.get("stats_reset") or ""))
+            cur = (
+                int(row.get("wal_bytes") or 0),
+                int(row.get("wal_records") or 0),
+                int(row.get("wal_fpi") or 0),
+                int(row.get("wal_buffers_full") or 0),
+            )
+            if key in self._last_seen:
+                prev = self._last_seen[key]
+                d_bytes = max(0, cur[0] - prev[0])
+                d_records = max(0, cur[1] - prev[1])
+                d_fpi = max(0, cur[2] - prev[2])
+                d_buf_full = max(0, cur[3] - prev[3])
+            else:
+                # Brand-new PID (pool scale-up) or recycled PID with a new stats_reset
+                d_bytes = max(0, cur[0])
+                d_records = max(0, cur[1])
+                d_fpi = max(0, cur[2])
+                d_buf_full = max(0, cur[3])
+
+            self._last_seen[key] = cur
+            tick_bytes += d_bytes
+            tick_records += d_records
+            tick_fpi += d_fpi
+            tick_buf_full += d_buf_full
+
+        self.wal_bytes += tick_bytes
+        self.wal_records += tick_records
+        self.wal_fpi += tick_fpi
+        self.wal_buffers_full += tick_buf_full
+        return {
+            "wal_bytes": tick_bytes,
+            "wal_records": tick_records,
+            "wal_fpi": tick_fpi,
+            "wal_buffers_full": tick_buf_full,
+        }
+
+    def totals(self) -> dict[str, Any]:
+        """Return isolated cumulative totals when backend WAL tracking is available."""
+        if not self.available:
+            return {}
+        return {
+            "wal_bytes": self.wal_bytes,
+            "wal_records": self.wal_records,
+            "wal_fpi": self.wal_fpi,
+            "wal_buffers_full": self.wal_buffers_full,
+            "wal_source": "backend",
+        }
+
+
+async def collect_backend_wal(
+    conn: AsyncConnection,
+    application_name: str,
+) -> dict[str, Any]:
+    """Query PostgreSQL 18 per-backend WAL stats for a specific application_name."""
+    from psycopg.rows import dict_row
+
+    try:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    a.pid,
+                    w.wal_records::bigint      AS wal_records,
+                    w.wal_fpi::bigint          AS wal_fpi,
+                    w.wal_bytes::bigint        AS wal_bytes,
+                    w.wal_buffers_full::bigint AS wal_buffers_full,
+                    w.stats_reset::text        AS stats_reset
+                FROM pg_stat_activity a
+                CROSS JOIN LATERAL pg_stat_get_backend_wal(a.pid) w
+                WHERE a.datname = current_database()
+                  AND a.application_name = %s
+                """,
+                (application_name,),
+            )
+            rows = await cur.fetchall()
+            return {
+                "available": True,
+                "application_name": application_name,
+                "backends": [dict(r) for r in rows],
+            }
+    except Exception as exc:
+        await conn.rollback()
+        return {
+            "available": False,
+            "application_name": application_name,
+            "backends": [],
+            "error": str(exc).splitlines()[0],
+        }
+
+
 async def collect_pg_snapshot(conn: AsyncConnection) -> dict[str, Any]:
     """Collect a comprehensive, permission-resilient PostgreSQL 18 telemetry snapshot."""
     from psycopg.rows import dict_row
@@ -239,12 +386,17 @@ async def collect_pg_snapshot(conn: AsyncConnection) -> dict[str, Any]:
                 "top_queries": [],
             }
 
+    # 7. PostgreSQL 18 isolated per-backend WAL for OLTP workers
+    snapshot["backend_wal"] = await collect_backend_wal(conn, "pagila-sim:worker")
+
     return snapshot
 
 
 def compute_pg_delta(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
+    *,
+    backend_wal_totals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute deltas between two PostgreSQL telemetry snapshots (run before vs after)."""
     if not before or not after:
@@ -261,11 +413,24 @@ def compute_pg_delta(
 
     lsn_b = (before.get("wal") or {}).get("lsn_bytes")
     lsn_a = (after.get("wal") or {}).get("lsn_bytes")
-    wal_bytes = (
+    cluster_wal_bytes = (
         max(0, int(lsn_a) - int(lsn_b))
         if lsn_b is not None and lsn_a is not None
         else None
     )
+
+    if backend_wal_totals and backend_wal_totals.get("wal_source") == "backend":
+        wal_bytes = int(backend_wal_totals.get("wal_bytes") or 0)
+        wal_records = int(backend_wal_totals.get("wal_records") or 0)
+        wal_fpi = int(backend_wal_totals.get("wal_fpi") or 0)
+        wal_buffers_full = int(backend_wal_totals.get("wal_buffers_full") or 0)
+        wal_source = "backend"
+    else:
+        wal_bytes = cluster_wal_bytes
+        wal_records = None
+        wal_fpi = None
+        wal_buffers_full = None
+        wal_source = "cluster_lsn"
 
     tables_b = {t["table_name"]: t for t in before.get("tables") or []}
     table_deltas = []
@@ -305,6 +470,11 @@ def compute_pg_delta(
         "temp_files": _diff("temp_files"),
         "temp_bytes": _diff("temp_bytes"),
         "wal_bytes": wal_bytes,
+        "wal_records": wal_records,
+        "wal_fpi": wal_fpi,
+        "wal_buffers_full": wal_buffers_full,
+        "cluster_wal_bytes": cluster_wal_bytes,
+        "wal_source": wal_source,
         "tables": table_deltas,
     }
 
@@ -488,12 +658,17 @@ async def collect_catalog_pg_snapshot(conn: AsyncConnection) -> dict[str, Any]:
                 "top_queries": [],
             }
 
+    # 6. PostgreSQL 18 isolated per-backend WAL for Catalog ETL workers
+    snapshot["backend_wal"] = await collect_backend_wal(conn, "pagila-sim:catalog")
+
     return snapshot
 
 
 def compute_catalog_pg_delta(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
+    *,
+    backend_wal_totals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute deltas between two Catalog ETL telemetry snapshots."""
     if not before or not after:
@@ -510,11 +685,24 @@ def compute_catalog_pg_delta(
 
     lsn_b = (before.get("wal") or {}).get("lsn_bytes")
     lsn_a = (after.get("wal") or {}).get("lsn_bytes")
-    wal_bytes = (
+    cluster_wal_bytes = (
         max(0, int(lsn_a) - int(lsn_b))
         if lsn_b is not None and lsn_a is not None
         else None
     )
+
+    if backend_wal_totals and backend_wal_totals.get("wal_source") == "backend":
+        wal_bytes = int(backend_wal_totals.get("wal_bytes") or 0)
+        wal_records = int(backend_wal_totals.get("wal_records") or 0)
+        wal_fpi = int(backend_wal_totals.get("wal_fpi") or 0)
+        wal_buffers_full = int(backend_wal_totals.get("wal_buffers_full") or 0)
+        wal_source = "backend"
+    else:
+        wal_bytes = cluster_wal_bytes
+        wal_records = None
+        wal_fpi = None
+        wal_buffers_full = None
+        wal_source = "cluster_lsn"
 
     tables_b = {t["table_name"]: t for t in before.get("tables") or []}
     table_deltas = []
@@ -547,5 +735,10 @@ def compute_catalog_pg_delta(
         "tup_inserted": _diff("tup_inserted"),
         "tup_updated": _diff("tup_updated"),
         "wal_bytes": wal_bytes,
+        "wal_records": wal_records,
+        "wal_fpi": wal_fpi,
+        "wal_buffers_full": wal_buffers_full,
+        "cluster_wal_bytes": cluster_wal_bytes,
+        "wal_source": wal_source,
         "tables": table_deltas,
     }

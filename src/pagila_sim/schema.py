@@ -82,6 +82,11 @@ CREATE TABLE IF NOT EXISTS workload_sim.catalog_batches (
     stage_seconds           double precision,
     load_seconds            double precision,
     load_wal_bytes          bigint,
+    load_wal_records        bigint,
+    load_wal_fpi            bigint,
+    load_wal_buffers_full   bigint,
+    cluster_load_wal_bytes  bigint,
+    wal_source              text,
     error_message           text,
     started_at              timestamptz NOT NULL DEFAULT clock_timestamp(),
     ended_at                timestamptz,
@@ -128,6 +133,13 @@ CREATE TABLE IF NOT EXISTS workload_sim.batch_inventory (
     inventory_id    integer NOT NULL,
     PRIMARY KEY (batch_id, inventory_id)
 );
+
+-- Safe idempotent upgrades for existing catalog_batches tables
+ALTER TABLE workload_sim.catalog_batches ADD COLUMN IF NOT EXISTS load_wal_records bigint;
+ALTER TABLE workload_sim.catalog_batches ADD COLUMN IF NOT EXISTS load_wal_fpi bigint;
+ALTER TABLE workload_sim.catalog_batches ADD COLUMN IF NOT EXISTS load_wal_buffers_full bigint;
+ALTER TABLE workload_sim.catalog_batches ADD COLUMN IF NOT EXISTS cluster_load_wal_bytes bigint;
+ALTER TABLE workload_sim.catalog_batches ADD COLUMN IF NOT EXISTS wal_source text;
 """
 
 
@@ -139,6 +151,13 @@ async def get_schema_status(conn: AsyncConnection) -> dict[str, bool]:
             SELECT
                 to_regclass('workload_sim.runs') IS NOT NULL,
                 to_regclass('workload_sim.catalog_batches') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = 'workload_sim'
+                      AND table_name = 'catalog_batches'
+                      AND column_name = 'load_wal_fpi'
+                )
             """
         )
         row = await cur.fetchone()
@@ -160,9 +179,21 @@ async def is_schema_initialized(conn: AsyncConnection) -> bool:
 
 
 async def is_catalog_schema_initialized(conn: AsyncConnection) -> bool:
-    """Return True if workload_sim.catalog_batches exists."""
+    """Return True if workload_sim.catalog_batches exists with PG18 WAL columns."""
     async with conn.cursor() as cur:
-        await cur.execute("SELECT to_regclass('workload_sim.catalog_batches') IS NOT NULL")
+        await cur.execute(
+            """
+            SELECT
+                to_regclass('workload_sim.catalog_batches') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = 'workload_sim'
+                      AND table_name = 'catalog_batches'
+                      AND column_name = 'load_wal_fpi'
+                )
+            """
+        )
         row = await cur.fetchone()
         return bool(row and row[0])
 
@@ -499,6 +530,28 @@ async def compare_runs(
             "wal_bytes_pct": _pct_change(
                 delta_a.get("wal_bytes"), delta_b.get("wal_bytes")
             ),
+            "wal_records_a": delta_a.get("wal_records"),
+            "wal_records_b": delta_b.get("wal_records"),
+            "wal_records_pct": _pct_change(
+                delta_a.get("wal_records"), delta_b.get("wal_records")
+            ),
+            "wal_fpi_a": delta_a.get("wal_fpi"),
+            "wal_fpi_b": delta_b.get("wal_fpi"),
+            "wal_fpi_pct": _pct_change(
+                delta_a.get("wal_fpi"), delta_b.get("wal_fpi")
+            ),
+            "wal_buffers_full_a": delta_a.get("wal_buffers_full"),
+            "wal_buffers_full_b": delta_b.get("wal_buffers_full"),
+            "wal_buffers_full_pct": _pct_change(
+                delta_a.get("wal_buffers_full"), delta_b.get("wal_buffers_full")
+            ),
+            "cluster_wal_bytes_a": delta_a.get("cluster_wal_bytes"),
+            "cluster_wal_bytes_b": delta_b.get("cluster_wal_bytes"),
+            "cluster_wal_bytes_pct": _pct_change(
+                delta_a.get("cluster_wal_bytes"), delta_b.get("cluster_wal_bytes")
+            ),
+            "wal_source_a": delta_a.get("wal_source"),
+            "wal_source_b": delta_b.get("wal_source"),
             "cache_hit_ratio_a": delta_a.get("cache_hit_ratio"),
             "cache_hit_ratio_b": delta_b.get("cache_hit_ratio"),
             "blks_read_a": delta_a.get("blks_read"),
@@ -538,6 +591,8 @@ async def list_catalog_batches(
                 status, staged_count, loaded_films, loaded_actors,
                 loaded_film_actors, loaded_film_categories, loaded_inventory,
                 stage_seconds, load_seconds, load_wal_bytes,
+                load_wal_records, load_wal_fpi, load_wal_buffers_full,
+                cluster_load_wal_bytes, wal_source,
                 error_message, started_at, ended_at, deleted_at
             FROM workload_sim.catalog_batches
             ORDER BY batch_id DESC
@@ -564,6 +619,8 @@ async def get_catalog_batch(
                 status, staged_count, loaded_films, loaded_actors,
                 loaded_film_actors, loaded_film_categories, loaded_inventory,
                 stage_seconds, load_seconds, load_wal_bytes,
+                load_wal_records, load_wal_fpi, load_wal_buffers_full,
+                cluster_load_wal_bytes, wal_source,
                 error_message, started_at, ended_at, deleted_at
             FROM workload_sim.catalog_batches
             WHERE batch_id = %s
@@ -656,6 +713,28 @@ async def compare_catalog_batches(
             "wal_per_film_pct": _pct_change(
                 batch_a["wal_per_film_bytes"], batch_b["wal_per_film_bytes"]
             ),
+            "load_wal_records_a": batch_a.get("load_wal_records"),
+            "load_wal_records_b": batch_b.get("load_wal_records"),
+            "load_wal_records_pct": _pct_change(
+                batch_a.get("load_wal_records"), batch_b.get("load_wal_records")
+            ),
+            "load_wal_fpi_a": batch_a.get("load_wal_fpi"),
+            "load_wal_fpi_b": batch_b.get("load_wal_fpi"),
+            "load_wal_fpi_pct": _pct_change(
+                batch_a.get("load_wal_fpi"), batch_b.get("load_wal_fpi")
+            ),
+            "load_wal_buffers_full_a": batch_a.get("load_wal_buffers_full"),
+            "load_wal_buffers_full_b": batch_b.get("load_wal_buffers_full"),
+            "load_wal_buffers_full_pct": _pct_change(
+                batch_a.get("load_wal_buffers_full"), batch_b.get("load_wal_buffers_full")
+            ),
+            "cluster_load_wal_bytes_a": batch_a.get("cluster_load_wal_bytes"),
+            "cluster_load_wal_bytes_b": batch_b.get("cluster_load_wal_bytes"),
+            "cluster_load_wal_bytes_pct": _pct_change(
+                batch_a.get("cluster_load_wal_bytes"), batch_b.get("cluster_load_wal_bytes")
+            ),
+            "wal_source_a": batch_a.get("wal_source"),
+            "wal_source_b": batch_b.get("wal_source"),
         },
     }
 

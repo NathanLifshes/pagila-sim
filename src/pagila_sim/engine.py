@@ -26,7 +26,11 @@ from pagila_sim.schema import (
     flush_run_artifacts,
     is_schema_initialized,
 )
-from pagila_sim.telemetry import collect_pg_snapshot, compute_pg_delta
+from pagila_sim.telemetry import (
+    BackendWalTracker,
+    collect_pg_snapshot,
+    compute_pg_delta,
+)
 
 
 class WorkloadEngine:
@@ -80,6 +84,7 @@ class WorkloadEngine:
         self._prev_wal_bytes: int | None = None
         self._prev_wal_time: float | None = None
         self.wal_bytes_per_sec: float | None = None
+        self._wal_tracker = BackendWalTracker()
         self.history_series: deque[dict[str, Any]] = deque(maxlen=180)
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._last_completed_summary: dict[str, Any] | None = None
@@ -148,6 +153,7 @@ class WorkloadEngine:
                 self.pg_before = await collect_pg_snapshot(conn)
                 self.pg_latest = self.pg_before
                 self.pg_delta = {}
+                self._wal_tracker.seed(self.pg_before.get("backend_wal"))
                 self._prev_wal_bytes = (self.pg_before.get("wal") or {}).get("lsn_bytes")
                 self._prev_wal_time = time.monotonic()
 
@@ -205,10 +211,17 @@ class WorkloadEngine:
         run_id = self.current_run_id
         if run_id is not None:
             try:
+                # Allow PostgreSQL backend stats collector to publish final counters
+                await asyncio.sleep(0.03)
                 async with self.pools.telemetry_pool.connection() as conn:
                     await self._flush_artifacts_with_conn(conn, run_id)
                     pg_after = await collect_pg_snapshot(conn)
-                    pg_delta = compute_pg_delta(self.pg_before, pg_after)
+                    self._wal_tracker.update(pg_after.get("backend_wal"))
+                    pg_delta = compute_pg_delta(
+                        self.pg_before,
+                        pg_after,
+                        backend_wal_totals=self._wal_tracker.totals(),
+                    )
                     self.pg_latest = pg_after
                     self.pg_delta = pg_delta
                     await finalize_run_record(
@@ -460,22 +473,29 @@ class WorkloadEngine:
                     async with self.pools.telemetry_pool.connection() as conn:
                         snap = await collect_pg_snapshot(conn)
                         now = time.monotonic()
+                        dt = max(0.1, now - self._prev_wal_time) if self._prev_wal_time else 1.0
                         lsn_bytes = (snap.get("wal") or {}).get("lsn_bytes")
-                        if (
+                        backend_wal = snap.get("backend_wal")
+                        if backend_wal and backend_wal.get("available"):
+                            tick_wal = self._wal_tracker.update(backend_wal)
+                            self.wal_bytes_per_sec = round(tick_wal["wal_bytes"] / dt, 1)
+                        elif (
                             lsn_bytes is not None
                             and self._prev_wal_bytes is not None
                             and self._prev_wal_time is not None
                             and now > self._prev_wal_time
                         ):
                             delta_wal = max(0, lsn_bytes - self._prev_wal_bytes)
-                            self.wal_bytes_per_sec = round(
-                                delta_wal / (now - self._prev_wal_time), 1
-                            )
+                            self.wal_bytes_per_sec = round(delta_wal / dt, 1)
                         self._prev_wal_bytes = lsn_bytes
                         self._prev_wal_time = now
 
                         self.pg_latest = snap
-                        self.pg_delta = compute_pg_delta(self.pg_before, snap)
+                        self.pg_delta = compute_pg_delta(
+                            self.pg_before,
+                            snap,
+                            backend_wal_totals=self._wal_tracker.totals(),
+                        )
 
                         # Periodically flush large artifact buffers to bound RAM
                         if (

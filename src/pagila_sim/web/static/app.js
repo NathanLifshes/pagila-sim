@@ -477,7 +477,18 @@ function renderEngineState(engine) {
   $("kpiWorkers").textContent = `${ctrl.active_workers ?? 0} / ${ctrl.target_workers ?? 0}`;
   $("kpiSessions").textContent = `PG active: ${act.active ?? 0} | lock waits: ${act.lock_waiting ?? 0}`;
   $("kpiWal").textContent = fmtBytes(pgDelta.wal_bytes ?? 0);
-  $("kpiWalRate").textContent = `${fmtNum((engine.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`;
+  const walParts = [`${fmtNum((engine.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`];
+  if (pgDelta.wal_fpi !== null && pgDelta.wal_fpi !== undefined) {
+    walParts.push(`FPI: ${fmtInt(pgDelta.wal_fpi)}`);
+  }
+  if (
+    pgDelta.wal_source === "backend" &&
+    pgDelta.cluster_wal_bytes !== null &&
+    pgDelta.cluster_wal_bytes !== undefined
+  ) {
+    walParts.push(`Cluster: ${fmtBytes(pgDelta.cluster_wal_bytes)}`);
+  }
+  $("kpiWalRate").textContent = walParts.join(" | ");
 
   const cacheHit = pgDelta.cache_hit_ratio ?? (pgLatest.database || {}).cache_hit_ratio;
   $("kpiCacheHit").textContent = cacheHit !== null && cacheHit !== undefined ? `${fmtNum(cacheHit, 2)}%` : "-";
@@ -723,6 +734,9 @@ async function runComparison() {
           <tr><td>p95 Latency (ms)</td><td class="num">${fmtNum(sd.p95_a_ms, 2)}</td><td class="num">${fmtNum(sd.p95_b_ms, 2)}</td><td class="num">${fmtPctSpan(sd.p95_pct, true)}</td></tr>
           <tr><td>p99 Latency (ms)</td><td class="num">${fmtNum(sd.p99_a_ms, 2)}</td><td class="num">${fmtNum(sd.p99_b_ms, 2)}</td><td class="num">${fmtPctSpan(sd.p99_pct, true)}</td></tr>
           <tr><td>WAL Generated</td><td class="num">${fmtBytes(sd.wal_bytes_a)}</td><td class="num">${fmtBytes(sd.wal_bytes_b)}</td><td class="num">${fmtPctSpan(sd.wal_bytes_pct, true)}</td></tr>
+          <tr><td>WAL FPI (Full-Page Images)</td><td class="num">${sd.wal_fpi_a != null ? fmtInt(sd.wal_fpi_a) : "-"}</td><td class="num">${sd.wal_fpi_b != null ? fmtInt(sd.wal_fpi_b) : "-"}</td><td class="num">${fmtPctSpan(sd.wal_fpi_pct, true)}</td></tr>
+          <tr><td>WAL Records</td><td class="num">${sd.wal_records_a != null ? fmtInt(sd.wal_records_a) : "-"}</td><td class="num">${sd.wal_records_b != null ? fmtInt(sd.wal_records_b) : "-"}</td><td class="num">${fmtPctSpan(sd.wal_records_pct, true)}</td></tr>
+          <tr><td>Cluster WAL (Total)</td><td class="num">${fmtBytes(sd.cluster_wal_bytes_a)}</td><td class="num">${fmtBytes(sd.cluster_wal_bytes_b)}</td><td class="num">${fmtPctSpan(sd.cluster_wal_bytes_pct, true)}</td></tr>
           <tr><td>Cache Hit Ratio</td><td class="num">${fmtNum(sd.cache_hit_ratio_a, 2)}%</td><td class="num">${fmtNum(sd.cache_hit_ratio_b, 2)}%</td><td class="num">-</td></tr>
         </tbody>
       </table>
@@ -801,12 +815,27 @@ function renderCatalogState(etl, pendingStagedCount, tmdbConfigured) {
   $("etlLoadRate").textContent = `${fmtNum(etl.load_seconds, 1)}s (${fmtNum(etl.load_rate, 1)} films/s)`;
   $("etlRelatedStat").textContent = `${fmtInt(etl.loaded_actors)} actors / ${fmtInt(etl.loaded_inventory)} inv`;
   $("etlLinksStat").textContent = `film_actor: ${fmtInt(etl.loaded_film_actors)} | film_cat: ${fmtInt(etl.loaded_film_categories)}`;
-  $("etlWalStat").textContent = fmtBytes(etl.load_wal_bytes ?? 0);
-  $("etlWalRateStat").textContent = `${fmtNum((etl.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`;
-
   const pgLatest = etl.pg_latest || {};
   const pgDelta = etl.pg_delta || {};
   const act = pgLatest.activity || {};
+  const displayWal = etl.load_wal_bytes ?? pgDelta.wal_bytes ?? 0;
+  const displayFpi = etl.load_wal_fpi ?? pgDelta.wal_fpi;
+  const displayClusterWal = etl.cluster_load_wal_bytes ?? pgDelta.cluster_wal_bytes;
+  const displayWalSource = etl.wal_source === "backend" ? "backend" : pgDelta.wal_source;
+
+  $("etlWalStat").textContent = fmtBytes(displayWal);
+  const etlWalParts = [`${fmtNum((etl.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`];
+  if (displayFpi !== null && displayFpi !== undefined) {
+    etlWalParts.push(`FPI: ${fmtInt(displayFpi)}`);
+  }
+  if (
+    displayWalSource === "backend" &&
+    displayClusterWal !== null &&
+    displayClusterWal !== undefined
+  ) {
+    etlWalParts.push(`Cluster: ${fmtBytes(displayClusterWal)}`);
+  }
+  $("etlWalRateStat").textContent = etlWalParts.join(" | ");
   $("etlWorkersStat").textContent = fmtInt(etl.active_load_workers ?? 0);
   $("etlSessionsStat").textContent = `PG catalog: ${act.catalog_workers ?? 0} | lock waits: ${act.lock_waiting ?? 0}`;
 
@@ -996,6 +1025,9 @@ async function runBatchComparison() {
           <tr><td>Load Rate (films/s)</td><td class="num">${fmtNum(d.load_rate_a, 2)}</td><td class="num">${fmtNum(d.load_rate_b, 2)}</td><td class="num">${fmtPctSpan(d.load_rate_pct, false)}</td></tr>
           <tr><td>Total Load WAL</td><td class="num">${fmtBytes(d.load_wal_bytes_a)}</td><td class="num">${fmtBytes(d.load_wal_bytes_b)}</td><td class="num">${fmtPctSpan(d.load_wal_bytes_pct, true)}</td></tr>
           <tr><td>WAL / Film</td><td class="num">${fmtBytes(d.wal_per_film_a)}</td><td class="num">${fmtBytes(d.wal_per_film_b)}</td><td class="num">${fmtPctSpan(d.wal_per_film_pct, true)}</td></tr>
+          <tr><td>WAL FPI (Full-Page Images)</td><td class="num">${d.load_wal_fpi_a != null ? fmtInt(d.load_wal_fpi_a) : "-"}</td><td class="num">${d.load_wal_fpi_b != null ? fmtInt(d.load_wal_fpi_b) : "-"}</td><td class="num">${fmtPctSpan(d.load_wal_fpi_pct, true)}</td></tr>
+          <tr><td>WAL Records</td><td class="num">${d.load_wal_records_a != null ? fmtInt(d.load_wal_records_a) : "-"}</td><td class="num">${d.load_wal_records_b != null ? fmtInt(d.load_wal_records_b) : "-"}</td><td class="num">${fmtPctSpan(d.load_wal_records_pct, true)}</td></tr>
+          <tr><td>Cluster WAL (Total)</td><td class="num">${fmtBytes(d.cluster_load_wal_bytes_a)}</td><td class="num">${fmtBytes(d.cluster_load_wal_bytes_b)}</td><td class="num">${fmtPctSpan(d.cluster_load_wal_bytes_pct, true)}</td></tr>
         </tbody>
       </table>
     `;
