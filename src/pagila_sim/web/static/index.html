@@ -37,6 +37,10 @@
         Catalog ETL
         <span class="nav-dot hidden" id="navCatalogDot" aria-hidden="true"></span>
       </button>
+      <button class="screen-btn" id="navHistoryBtn" data-screen="historyScreen" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15.5 14"></polyline></svg>
+        History &amp; Compare
+      </button>
     </nav>
 
     <div class="topbar-badges">
@@ -49,9 +53,8 @@
 
   <div id="alertBanner" class="banner hidden"></div>
 
-  <!-- SCREEN 1: RENTING OLTP WORKLOAD -->
+  <!-- SCREEN 1: RENTING OLTP WORKLOAD (/) -->
   <main class="layout screen-view active" id="oltpScreen">
-    <!-- Left Column: Launch & Live Controls -->
     <aside class="sidebar">
       <section class="card">
         <div class="card-header">
@@ -171,7 +174,6 @@
       </section>
     </aside>
 
-    <!-- Right Column: KPIs, Live Charts, DBA Inspector -->
     <section class="main-content">
       <div class="kpi-grid">
         <div class="kpi-card kpi-tps">
@@ -180,52 +182,78 @@
           <div class="kpi-sub" id="kpiTotalOps">Total: 0 ops</div>
         </div>
         <div class="kpi-card kpi-latency">
-          <div class="kpi-label">Latency p50 / p95 / p99</div>
-          <div class="kpi-value small" id="kpiLatency">- / - / - ms</div>
-          <div class="kpi-sub" id="kpiElapsed">Elapsed: 0s</div>
+          <div class="kpi-label">Waits &amp; Blocks</div>
+          <div class="kpi-value small" id="kpiWaitsBlocks">0 wait / 0 blk</div>
+          <div class="kpi-sub" id="kpiTopWait">No active waits</div>
         </div>
         <div class="kpi-card kpi-workers">
-          <div class="kpi-label">Active Workers / Sessions</div>
-          <div class="kpi-value" id="kpiWorkers">0</div>
-          <div class="kpi-sub" id="kpiSessions">PG active: 0 | waiting: 0</div>
+          <div class="kpi-label">Active Sessions</div>
+          <div class="kpi-value" id="kpiWorkers">0 / 0</div>
+          <div class="kpi-sub" id="kpiSessions">PG active: 0 | idle in tx: 0</div>
         </div>
         <div class="kpi-card kpi-wal">
-          <div class="kpi-label">WAL Generated (Isolated)</div>
+          <div class="kpi-label">OLTP WAL (Isolated)</div>
           <div class="kpi-value" id="kpiWal">0 B</div>
-          <div class="kpi-sub" id="kpiWalRate">0 KB/s</div>
+          <div class="kpi-sub" id="kpiWalRate">0.0 KB/s</div>
         </div>
         <div class="kpi-card kpi-cache">
-          <div class="kpi-label">Buffer Cache Hit</div>
+          <div class="kpi-label">I/O &amp; Buffer Cache</div>
           <div class="kpi-value" id="kpiCacheHit">-</div>
-          <div class="kpi-sub" id="kpiBlksRead">Disk reads: 0 blks</div>
+          <div class="kpi-sub" id="kpiIoSummary">R: 0 | W: 0 KB/s | Evict: 0/s</div>
         </div>
         <div class="kpi-card kpi-errors">
-          <div class="kpi-label">Errors / Inserted Rows</div>
+          <div class="kpi-label">Errors &amp; Rows</div>
           <div class="kpi-value" id="kpiErrors">0</div>
-          <div class="kpi-sub" id="kpiInserted">Rentals: 0 | Payments: 0</div>
+          <div class="kpi-sub" id="kpiInserted">Rentals: 0 | Pay: 0 | Temp: 0 B</div>
         </div>
       </div>
 
       <div class="charts-grid">
         <div class="card chart-card">
-          <h3>Throughput (TPS) &amp; Active Workers</h3>
+          <h3>Throughput (TPS) &amp; Session States (Active / Waiting / Blocked)</h3>
           <div class="chart-wrap"><canvas id="tpsChart"></canvas></div>
         </div>
         <div class="card chart-card">
-          <h3>Latency Percentiles (ms) &amp; WAL (KB/s)</h3>
-          <div class="chart-wrap"><canvas id="latencyChart"></canvas></div>
+          <h3>PostgreSQL I/O (Read/Write KB/s), Evictions/s &amp; Isolated OLTP WAL (KB/s)</h3>
+          <div class="chart-wrap"><canvas id="ioWalChart"></canvas></div>
         </div>
       </div>
 
       <section class="card">
         <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="opsTab" data-tab-group="oltp" role="tab">Operations &amp; Errors</button>
-          <button class="tab" data-tab="pgTab" data-tab-group="oltp" role="tab">Postgres Internals &amp; pg_stat_statements</button>
-          <button class="tab" data-tab="historyTab" data-tab-group="oltp" role="tab">Run History &amp; Compare</button>
+          <button class="tab active" data-tab="oltpWaitsTab" data-tab-group="oltp" role="tab">
+            Waits &amp; Blocks <span class="tab-badge hidden" id="oltpWaitsBadge"></span>
+          </button>
+          <button class="tab" data-tab="oltpIoTab" data-tab-group="oltp" role="tab">
+            I/O &amp; Checkpoints <span class="tab-badge hidden" id="oltpIoBadge"></span>
+          </button>
+          <button class="tab" data-tab="oltpMemTab" data-tab-group="oltp" role="tab">
+            Memory, Storage &amp; Vacuum <span class="tab-badge hidden" id="oltpMemBadge"></span>
+          </button>
+          <button class="tab" data-tab="oltpSettingsTab" data-tab-group="oltp" role="tab">
+            DB Variables (pg_settings) <span class="tab-badge info hidden" id="oltpSettingsBadge"></span>
+          </button>
+          <button class="tab" data-tab="oltpOpsTab" data-tab-group="oltp" role="tab">Operations &amp; Queries</button>
         </div>
 
-        <!-- Tab 1: Operations & Errors -->
-        <div class="tab-panel active" data-tab-group="oltp" id="opsTab">
+        <div class="tab-panel active" data-tab-group="oltp" id="oltpWaitsTab">
+          <div id="oltpWaitsContent" class="monitor-stack"><div class="empty">Waiting for PostgreSQL 18 monitor snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="oltp" id="oltpIoTab">
+          <div id="oltpIoContent" class="monitor-stack"><div class="empty">Waiting for pg_stat_io &amp; checkpointer snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="oltp" id="oltpMemTab">
+          <div id="oltpMemContent" class="monitor-stack"><div class="empty">Waiting for memory, vacuum &amp; storage snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="oltp" id="oltpSettingsTab">
+          <div id="oltpSettingsContent" class="monitor-stack"><div class="empty">Loading pg_settings...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="oltp" id="oltpOpsTab">
+          <h3>Per-Operation Live Metrics</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -245,15 +273,13 @@
               </tbody>
             </table>
           </div>
+
           <h3 class="mt-16">Recent PostgreSQL Errors</h3>
           <div id="errorsFeed" class="errors-feed">
             <div class="empty">No errors recorded.</div>
           </div>
-        </div>
 
-        <!-- Tab 2: Postgres Internals -->
-        <div class="tab-panel" data-tab-group="oltp" id="pgTab">
-          <h3>Core Pagila Table Activity (Run Delta / Live Tuples)</h3>
+          <h3 class="mt-16">Core Pagila Table Activity (Run Delta / Live Tuples)</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -295,47 +321,12 @@
             </table>
           </div>
         </div>
-
-        <!-- Tab 3: Run History & Compare -->
-        <div class="tab-panel" data-tab-group="oltp" id="historyTab">
-          <div class="compare-bar">
-            <label>Baseline Run A <select id="compareRunA"></select></label>
-            <label>Compare Run B <select id="compareRunB"></select></label>
-            <button class="btn btn-accent" id="compareBtn">Compare Runs</button>
-            <button class="btn btn-secondary" id="refreshRunsBtn">Refresh</button>
-          </div>
-          <div id="compareResult" class="compare-box hidden"></div>
-
-          <div class="table-wrap mt-16">
-            <table>
-              <thead>
-                <tr>
-                  <th class="num">ID</th>
-                  <th>Label</th>
-                  <th>Profile</th>
-                  <th>Status</th>
-                  <th class="num">Dur (s)</th>
-                  <th class="num">Avg TPS</th>
-                  <th class="num">p95 (ms)</th>
-                  <th class="num">Errors</th>
-                  <th class="num">WAL</th>
-                  <th class="num">Rentals / Payments</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="runsTableBody">
-                <tr><td colspan="11" class="empty">No runs recorded yet.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
       </section>
     </section>
   </main>
 
   <!-- SCREEN 2: DEDICATED CATALOG ETL COCKPIT (/catalog) -->
   <main class="layout screen-view hidden" id="catalogScreen">
-    <!-- Left Sidebar: ETL Controls & Pipeline Status -->
     <aside class="sidebar">
       <section class="card">
         <div class="card-header">
@@ -431,40 +422,39 @@
       </section>
     </aside>
 
-    <!-- Right Main Content: 6 KPIs, 2 Live Charts, Tabbed Inspector -->
     <section class="main-content">
       <div id="etlErrorBox" class="banner etl-banner hidden"></div>
 
       <div class="kpi-grid">
         <div class="kpi-card kpi-workers">
-          <div class="kpi-label">Phase 1: Staged</div>
+          <div class="kpi-label">Stage &amp; Load Progress</div>
           <div class="kpi-value small" id="etlStagedStat">0 / 0</div>
-          <div class="kpi-sub" id="etlStageRate">0.0s (0.0 films/s)</div>
+          <div class="kpi-sub" id="etlStageRate">0.0s (0.0 f/s) | Loaded: 0</div>
+        </div>
+        <div class="kpi-card kpi-latency">
+          <div class="kpi-label">Waits &amp; Blocks (Catalog)</div>
+          <div class="kpi-value small" id="etlWaitsBlocks">0 wait / 0 blk</div>
+          <div class="kpi-sub" id="etlTopWait">No active waits</div>
         </div>
         <div class="kpi-card kpi-tps">
-          <div class="kpi-label">Phase 2: Films Loaded</div>
-          <div class="kpi-value small" id="etlLoadedFilmsStat">0 films</div>
-          <div class="kpi-sub" id="etlLoadRate">0.0s (0.0 films/s)</div>
-        </div>
-        <div class="kpi-card kpi-cache">
-          <div class="kpi-label">Related Rows Created</div>
-          <div class="kpi-value small" id="etlRelatedStat">0 actors / 0 inv</div>
-          <div class="kpi-sub" id="etlLinksStat">film_actor: 0 | film_cat: 0</div>
+          <div class="kpi-label">Catalog Workers &amp; Sessions</div>
+          <div class="kpi-value" id="etlWorkersStat">0</div>
+          <div class="kpi-sub" id="etlSessionsStat">PG catalog: 0 | waiting: 0</div>
         </div>
         <div class="kpi-card kpi-wal">
           <div class="kpi-label">Catalog WAL (Isolated)</div>
           <div class="kpi-value" id="etlWalStat">0 B</div>
           <div class="kpi-sub" id="etlWalRateStat">0.0 KB/s</div>
         </div>
-        <div class="kpi-card kpi-latency">
-          <div class="kpi-label">Active Catalog Workers</div>
-          <div class="kpi-value" id="etlWorkersStat">0</div>
-          <div class="kpi-sub" id="etlSessionsStat">PG catalog: 0 | waiting: 0</div>
+        <div class="kpi-card kpi-cache">
+          <div class="kpi-label">Catalog I/O &amp; Cache</div>
+          <div class="kpi-value" id="etlCacheHitStat">-</div>
+          <div class="kpi-sub" id="etlIoSummary">R: 0 | W: 0 KB/s | Ext: 0</div>
         </div>
         <div class="kpi-card kpi-errors">
-          <div class="kpi-label">Buffer Cache Hit</div>
-          <div class="kpi-value" id="etlCacheHitStat">-</div>
-          <div class="kpi-sub" id="etlBlksReadStat">Disk reads: 0 blks</div>
+          <div class="kpi-label">Related Rows &amp; Spills</div>
+          <div class="kpi-value small" id="etlRelatedStat">0 actors / 0 inv</div>
+          <div class="kpi-sub" id="etlLinksStat">film_actor: 0 | Temp: 0 B</div>
         </div>
       </div>
 
@@ -474,20 +464,45 @@
           <div class="chart-wrap"><canvas id="etlThroughputChart"></canvas></div>
         </div>
         <div class="card chart-card">
-          <h3>Postgres Load Impact — WAL (KB/s) &amp; Catalog Workers</h3>
+          <h3>Catalog PG 18 Impact — Isolated WAL (KB/s), Isolated I/O (KB/s) &amp; Waiting</h3>
           <div class="chart-wrap"><canvas id="etlPgImpactChart"></canvas></div>
         </div>
       </div>
 
       <section class="card">
         <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="catFeedTab" data-tab-group="catalog" role="tab">Live Feed &amp; Titles</button>
-          <button class="tab" data-tab="catPgTab" data-tab-group="catalog" role="tab">Catalog Postgres Internals &amp; pg_stat_statements</button>
-          <button class="tab" data-tab="catHistoryTab" data-tab-group="catalog" role="tab">Batch History &amp; Compare</button>
+          <button class="tab active" data-tab="catWaitsTab" data-tab-group="catalog" role="tab">
+            Waits &amp; Blocks <span class="tab-badge hidden" id="catWaitsBadge"></span>
+          </button>
+          <button class="tab" data-tab="catIoTab" data-tab-group="catalog" role="tab">
+            I/O &amp; Checkpoints <span class="tab-badge hidden" id="catIoBadge"></span>
+          </button>
+          <button class="tab" data-tab="catMemTab" data-tab-group="catalog" role="tab">
+            Memory, Storage &amp; Vacuum <span class="tab-badge hidden" id="catMemBadge"></span>
+          </button>
+          <button class="tab" data-tab="catSettingsTab" data-tab-group="catalog" role="tab">
+            DB Variables (pg_settings) <span class="tab-badge info hidden" id="catSettingsBadge"></span>
+          </button>
+          <button class="tab" data-tab="catOpsTab" data-tab-group="catalog" role="tab">Live Feed &amp; Queries</button>
         </div>
 
-        <!-- Catalog Tab 1: Live Feed & Row Breakdown -->
-        <div class="tab-panel active" data-tab-group="catalog" id="catFeedTab">
+        <div class="tab-panel active" data-tab-group="catalog" id="catWaitsTab">
+          <div id="catWaitsContent" class="monitor-stack"><div class="empty">Waiting for PostgreSQL 18 monitor snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="catalog" id="catIoTab">
+          <div id="catIoContent" class="monitor-stack"><div class="empty">Waiting for pg_stat_io &amp; checkpointer snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="catalog" id="catMemTab">
+          <div id="catMemContent" class="monitor-stack"><div class="empty">Waiting for memory, vacuum &amp; storage snapshot...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="catalog" id="catSettingsTab">
+          <div id="catSettingsContent" class="monitor-stack"><div class="empty">Loading pg_settings...</div></div>
+        </div>
+
+        <div class="tab-panel" data-tab-group="catalog" id="catOpsTab">
           <h3>Recent Imported / Staged Titles</h3>
           <div id="etlRecentTitles" class="recent-titles">
             <div class="empty">No catalog activity yet.</div>
@@ -508,11 +523,8 @@
               </tbody>
             </table>
           </div>
-        </div>
 
-        <!-- Catalog Tab 2: Catalog Postgres Internals -->
-        <div class="tab-panel" data-tab-group="catalog" id="catPgTab">
-          <h3>Catalog &amp; Staging Table Stats (Batch Delta / Live Size)</h3>
+          <h3 class="mt-16">Catalog &amp; Staging Table Stats (Batch Delta / Live Size)</h3>
           <div class="table-wrap">
             <table>
               <thead>
@@ -553,40 +565,106 @@
             </table>
           </div>
         </div>
-
-        <!-- Catalog Tab 3: Batch History & Compare -->
-        <div class="tab-panel" data-tab-group="catalog" id="catHistoryTab">
-          <div class="compare-bar">
-            <label>Baseline Batch A <select id="compareBatchA"></select></label>
-            <label>Compare Batch B <select id="compareBatchB"></select></label>
-            <button class="btn btn-accent" id="compareBatchBtn">Compare Batches</button>
-            <button class="btn btn-secondary" id="refreshBatchesBtn">Refresh</button>
-          </div>
-          <div id="batchCompareResult" class="compare-box hidden"></div>
-
-          <div class="table-wrap mt-16">
-            <table>
-              <thead>
-                <tr>
-                  <th class="num">ID</th>
-                  <th>Source</th>
-                  <th>Years</th>
-                  <th>Status</th>
-                  <th class="num">Req / Staged</th>
-                  <th class="num">Films / Actors / Inv</th>
-                  <th class="num">Stage (s)</th>
-                  <th class="num">Load (s)</th>
-                  <th class="num">WAL</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="catalogBatchesBody">
-                <tr><td colspan="10" class="empty">No catalog batches yet.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
       </section>
+    </section>
+  </main>
+
+  <!-- SCREEN 3: DEDICATED HISTORY & COMPARE (/history) -->
+  <main class="history-layout screen-view hidden" id="historyScreen">
+    <div class="kpi-grid">
+      <div class="kpi-card kpi-tps">
+        <div class="kpi-label">Recorded OLTP Runs</div>
+        <div class="kpi-value" id="histRunsCount">0</div>
+        <div class="kpi-sub">Persisted in workload_sim.runs</div>
+      </div>
+      <div class="kpi-card kpi-workers">
+        <div class="kpi-label">Recorded Catalog Batches</div>
+        <div class="kpi-value" id="histBatchesCount">0</div>
+        <div class="kpi-sub">Persisted in catalog_batches</div>
+      </div>
+      <div class="kpi-card kpi-latency">
+        <div class="kpi-label">Best OLTP p95 Latency</div>
+        <div class="kpi-value" id="histBestP95">-</div>
+        <div class="kpi-sub">Saved run benchmark (p50/p95/p99 preserved)</div>
+      </div>
+      <div class="kpi-card kpi-wal">
+        <div class="kpi-label">Best Catalog Load Rate</div>
+        <div class="kpi-value" id="histBestLoadRate">-</div>
+        <div class="kpi-sub">Peak parallel promote throughput</div>
+      </div>
+    </div>
+
+    <div class="history-toolbar">
+      <div class="tabs history-toggle" role="tablist">
+        <button class="tab active" id="histOltpBtn" type="button" role="tab">OLTP Runs</button>
+        <button class="tab" id="histCatBtn" type="button" role="tab">Catalog Batches</button>
+      </div>
+      <span class="hint">Persisted <code>p50 / p95 / p99</code>, isolated WAL, and FPI stay available here for side-by-side comparisons.</span>
+    </div>
+
+    <section class="card" id="histOltpPanel">
+      <div class="compare-bar">
+        <label>Baseline Run A <select id="compareRunA"></select></label>
+        <label>Compare Run B <select id="compareRunB"></select></label>
+        <button class="btn btn-accent" id="compareBtn">Compare Runs</button>
+        <button class="btn btn-secondary" id="refreshRunsBtn">Refresh</button>
+      </div>
+      <div id="compareResult" class="compare-box hidden"></div>
+
+      <div class="table-wrap mt-16">
+        <table>
+          <thead>
+            <tr>
+              <th class="num">ID</th>
+              <th>Label</th>
+              <th>Profile</th>
+              <th>Status</th>
+              <th class="num">Dur (s)</th>
+              <th class="num">Avg TPS</th>
+              <th class="num">p95 (ms)</th>
+              <th class="num">Errors</th>
+              <th class="num">WAL</th>
+              <th class="num">Rentals / Payments</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="runsTableBody">
+            <tr><td colspan="11" class="empty">No runs recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card hidden" id="histCatPanel">
+      <div class="compare-bar">
+        <label>Baseline Batch A <select id="compareBatchA"></select></label>
+        <label>Compare Batch B <select id="compareBatchB"></select></label>
+        <button class="btn btn-accent" id="compareBatchBtn">Compare Batches</button>
+        <button class="btn btn-secondary" id="refreshBatchesBtn">Refresh</button>
+      </div>
+      <div id="batchCompareResult" class="compare-box hidden"></div>
+
+      <div class="table-wrap mt-16">
+        <table>
+          <thead>
+            <tr>
+              <th class="num">ID</th>
+              <th>Source</th>
+              <th>Years</th>
+              <th>Status</th>
+              <th class="num">Req / Staged</th>
+              <th class="num">Films / Actors / Inv</th>
+              <th class="num">Stage (s)</th>
+              <th class="num">Load (s)</th>
+              <th class="num">WAL</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="catalogBatchesBody">
+            <tr><td colspan="10" class="empty">No catalog batches yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </main>
 </body>

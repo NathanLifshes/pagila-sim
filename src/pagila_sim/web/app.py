@@ -40,7 +40,12 @@ from pagila_sim.schema import (
     list_catalog_batches,
     list_runs,
 )
-from pagila_sim.telemetry import collect_catalog_pg_snapshot, collect_pg_snapshot
+from pagila_sim.telemetry import (
+    collect_catalog_pg_snapshot,
+    collect_db_monitor_snapshot,
+    collect_db_settings,
+    collect_pg_snapshot,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -112,6 +117,41 @@ def create_app(
     async def catalog_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/history", include_in_schema=False)
+    async def history_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/db/monitor")
+    async def api_db_monitor() -> dict[str, Any]:
+        db_pools: DatabasePools = app.state.pools
+        try:
+            if not db_pools._opened:
+                await db_pools.open()
+            async with db_pools.telemetry_pool.connection() as conn:
+                monitor = await collect_db_monitor_snapshot(conn)
+            return {"available": True, "monitor": monitor}
+        except Exception as exc:
+            return {"available": False, "error": str(exc).splitlines()[0], "monitor": None}
+
+    @app.get("/api/db/settings")
+    async def api_db_settings() -> dict[str, Any]:
+        db_pools: DatabasePools = app.state.pools
+        try:
+            if not db_pools._opened:
+                await db_pools.open()
+            async with db_pools.telemetry_pool.connection() as conn:
+                return await collect_db_settings(conn)
+        except Exception as exc:
+            return {
+                "available": False,
+                "read_only": True,
+                "categories": [],
+                "total_count": 0,
+                "modified_count": 0,
+                "settings": [],
+                "error": str(exc).splitlines()[0],
+            }
+
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         db_pools: DatabasePools = app.state.pools
@@ -123,6 +163,7 @@ def create_app(
         catalog_schema_ready = False
         pending_staged = 0
         idle_pg_snapshot: dict[str, Any] | None = None
+        idle_pg_monitor: dict[str, Any] | None = None
         db_error = app.state.db_error
 
         try:
@@ -137,6 +178,7 @@ def create_app(
                     pending_staged = await count_pending_staged(conn)
                 if sim_engine.status == "idle":
                     idle_pg_snapshot = await collect_pg_snapshot(conn)
+                    idle_pg_monitor = await collect_db_monitor_snapshot(conn)
             app.state.db_error = None
             db_error = None
         except Exception as exc:
@@ -144,6 +186,8 @@ def create_app(
 
         if sim_engine.status == "idle" and idle_pg_snapshot is not None:
             sim_engine.pg_latest = idle_pg_snapshot
+        if sim_engine.status == "idle" and idle_pg_monitor is not None:
+            sim_engine.pg_monitor = idle_pg_monitor
 
         state = sim_engine.get_state()
         etl_manager: CatalogETLManager = app.state.catalog_etl
@@ -297,6 +341,7 @@ def create_app(
                     pending_staged = await count_pending_staged(conn)
                 if not etl_manager.is_busy():
                     etl_manager.pg_latest = await collect_catalog_pg_snapshot(conn)
+                    etl_manager.pg_monitor = await collect_db_monitor_snapshot(conn)
         except Exception:
             pass
         return {
@@ -379,15 +424,23 @@ def create_app(
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()
+        db_pools: DatabasePools = app.state.pools
         sim_engine: WorkloadEngine = app.state.engine
         queue = sim_engine.subscribe()
         try:
             await websocket.send_json(sim_engine.get_state())
             while True:
                 try:
-                    payload = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    payload = await asyncio.wait_for(queue.get(), timeout=3.0)
                     await websocket.send_json(payload)
                 except asyncio.TimeoutError:
+                    if sim_engine.status == "idle":
+                        try:
+                            async with db_pools.telemetry_pool.connection() as conn:
+                                sim_engine.pg_latest = await collect_pg_snapshot(conn)
+                                sim_engine.pg_monitor = await collect_db_monitor_snapshot(conn)
+                        except Exception:
+                            pass
                     await websocket.send_json(sim_engine.get_state())
         except WebSocketDisconnect:
             pass
@@ -419,9 +472,16 @@ def create_app(
             await websocket.send_json(await _wrap(etl_manager.get_state()))
             while True:
                 try:
-                    payload = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    payload = await asyncio.wait_for(queue.get(), timeout=3.0)
                     await websocket.send_json(await _wrap(payload))
                 except asyncio.TimeoutError:
+                    if not etl_manager.is_busy():
+                        try:
+                            async with db_pools.telemetry_pool.connection() as conn:
+                                etl_manager.pg_latest = await collect_catalog_pg_snapshot(conn)
+                                etl_manager.pg_monitor = await collect_db_monitor_snapshot(conn)
+                        except Exception:
+                            pass
                     await websocket.send_json(await _wrap(etl_manager.get_state()))
         except WebSocketDisconnect:
             pass

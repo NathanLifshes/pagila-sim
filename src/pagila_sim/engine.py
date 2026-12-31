@@ -27,7 +27,9 @@ from pagila_sim.schema import (
     is_schema_initialized,
 )
 from pagila_sim.telemetry import (
+    BackendIoTracker,
     BackendWalTracker,
+    collect_db_monitor_snapshot,
     collect_pg_snapshot,
     compute_pg_delta,
 )
@@ -81,10 +83,16 @@ class WorkloadEngine:
         self.pg_before: dict[str, Any] | None = None
         self.pg_latest: dict[str, Any] | None = None
         self.pg_delta: dict[str, Any] = {}
+        self.pg_monitor: dict[str, Any] | None = None
         self._prev_wal_bytes: int | None = None
         self._prev_wal_time: float | None = None
         self.wal_bytes_per_sec: float | None = None
+        self.io_read_bytes_per_sec: float | None = None
+        self.io_write_bytes_per_sec: float | None = None
+        self.evictions_per_sec: float | None = None
+        self._prev_cluster_evictions: int | None = None
         self._wal_tracker = BackendWalTracker()
+        self._io_tracker = BackendIoTracker()
         self.history_series: deque[dict[str, Any]] = deque(maxlen=180)
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._last_completed_summary: dict[str, Any] | None = None
@@ -142,6 +150,10 @@ class WorkloadEngine:
             self._prev_wal_bytes = None
             self._prev_wal_time = None
             self.wal_bytes_per_sec = None
+            self.io_read_bytes_per_sec = None
+            self.io_write_bytes_per_sec = None
+            self.evictions_per_sec = None
+            self._prev_cluster_evictions = None
 
             self._stop_event.clear()
             self._resume_event.set()
@@ -154,6 +166,14 @@ class WorkloadEngine:
                 self.pg_latest = self.pg_before
                 self.pg_delta = {}
                 self._wal_tracker.seed(self.pg_before.get("backend_wal"))
+                self.pg_monitor = await collect_db_monitor_snapshot(conn)
+                self._io_tracker.seed(self.pg_monitor.get("backend_io_oltp"))
+                self._prev_cluster_evictions = int(
+                    ((self.pg_monitor.get("pg_stat_io") or {}).get("totals") or {}).get(
+                        "evictions"
+                    )
+                    or 0
+                )
                 self._prev_wal_bytes = (self.pg_before.get("wal") or {}).get("lsn_bytes")
                 self._prev_wal_time = time.monotonic()
 
@@ -217,6 +237,9 @@ class WorkloadEngine:
                     await self._flush_artifacts_with_conn(conn, run_id)
                     pg_after = await collect_pg_snapshot(conn)
                     self._wal_tracker.update(pg_after.get("backend_wal"))
+                    mon_after = await collect_db_monitor_snapshot(conn)
+                    self._io_tracker.update(mon_after.get("backend_io_oltp"))
+                    self.pg_monitor = mon_after
                     pg_delta = compute_pg_delta(
                         self.pg_before,
                         pg_after,
@@ -497,6 +520,23 @@ class WorkloadEngine:
                             backend_wal_totals=self._wal_tracker.totals(),
                         )
 
+                        mon = await collect_db_monitor_snapshot(conn)
+                        backend_io = mon.get("backend_io_oltp")
+                        if backend_io and backend_io.get("available"):
+                            tick_io = self._io_tracker.update(backend_io)
+                            self.io_read_bytes_per_sec = round(float(tick_io["read_bytes"]) / dt, 1)
+                            self.io_write_bytes_per_sec = round(float(tick_io["write_bytes"]) / dt, 1)
+                        cur_evict = int(
+                            ((mon.get("pg_stat_io") or {}).get("totals") or {}).get("evictions")
+                            or 0
+                        )
+                        if self._prev_cluster_evictions is not None:
+                            self.evictions_per_sec = round(
+                                max(0, cur_evict - self._prev_cluster_evictions) / dt, 2
+                            )
+                        self._prev_cluster_evictions = cur_evict
+                        self.pg_monitor = mon
+
                         # Periodically flush large artifact buffers to bound RAM
                         if (
                             self.current_run_id is not None
@@ -512,6 +552,7 @@ class WorkloadEngine:
                 state = self.get_state()
                 metrics_snap = state.get("metrics") or {}
                 window = metrics_snap.get("window") or {}
+                sess_sum = (self.pg_monitor or {}).get("sessions_summary") or {}
                 self.history_series.append(
                     {
                         "elapsed_s": metrics_snap.get("elapsed_seconds", 0),
@@ -522,6 +563,12 @@ class WorkloadEngine:
                         "p99_ms": window.get("p99_ms") or 0,
                         "workers": state["controls"]["active_workers"],
                         "wal_kb_s": round((self.wal_bytes_per_sec or 0.0) / 1024.0, 1),
+                        "active_sessions": int(sess_sum.get("active") or 0),
+                        "waiting_sessions": int(sess_sum.get("waiting") or 0),
+                        "blocked_sessions": int(sess_sum.get("blocked") or 0),
+                        "io_read_kb_s": round((self.io_read_bytes_per_sec or 0.0) / 1024.0, 1),
+                        "io_write_kb_s": round((self.io_write_bytes_per_sec or 0.0) / 1024.0, 1),
+                        "evictions_per_sec": round(self.evictions_per_sec or 0.0, 2),
                     }
                 )
                 state["series"] = list(self.history_series)
@@ -576,6 +623,11 @@ class WorkloadEngine:
             "metrics": self.metrics.live_snapshot() if self.metrics else None,
             "pg_latest": self.pg_latest,
             "pg_delta": self.pg_delta,
+            "pg_monitor": self.pg_monitor,
+            "backend_io_totals": self._io_tracker.totals(),
             "wal_bytes_per_sec": self.wal_bytes_per_sec,
+            "io_read_bytes_per_sec": self.io_read_bytes_per_sec,
+            "io_write_bytes_per_sec": self.io_write_bytes_per_sec,
+            "evictions_per_sec": self.evictions_per_sec,
             "series": list(self.history_series),
         }

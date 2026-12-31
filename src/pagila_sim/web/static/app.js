@@ -1,5 +1,6 @@
 const state = {
   activeScreen: "oltpScreen",
+  historyDataset: "oltp",
   profiles: [],
   runs: [],
   catalogBatches: [],
@@ -8,12 +9,21 @@ const state = {
   ws: null,
   catalogWs: null,
   tpsChart: null,
-  latencyChart: null,
+  ioWalChart: null,
   etlThroughputChart: null,
   etlPgImpactChart: null,
   liveControlsDirty: false,
   pendingStagedCount: 0,
   tmdbConfigured: false,
+  dbSettings: null,
+  settingsFilter: {
+    oltp: { category: "All", search: "", modifiedOnly: false },
+    cat: { category: "All", search: "", modifiedOnly: false },
+  },
+  latestOltpMonitor: null,
+  latestOltpBackendIo: null,
+  latestCatMonitor: null,
+  latestCatBackendIo: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -44,7 +54,8 @@ function escapeHtml(text) {
   return String(text ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
 function showBanner(msg, isInfo = false) {
@@ -71,6 +82,18 @@ function fmtPctSpan(pct, lowerIsBetter) {
   return `<span class="${cls}">${sign}${Number(pct).toFixed(1)}%</span>`;
 }
 
+function setTabBadge(id, text, cls = "") {
+  const el = $(id);
+  if (!el) return;
+  if (!text) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = text;
+  el.className = `tab-badge${cls ? " " + cls : ""}`;
+}
+
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json" },
@@ -84,53 +107,78 @@ async function apiFetch(url, options = {}) {
 }
 
 /* --------------------------------------------------------------------------
- * Dual-Screen Router (/  <->  /catalog)
+ * 3-Screen Router (/  <->  /catalog  <->  /history)
  * -------------------------------------------------------------------------- */
+function screenFromPath(pathname) {
+  if (pathname === "/catalog") return "catalogScreen";
+  if (pathname === "/history") return "historyScreen";
+  return "oltpScreen";
+}
+
+function pathForScreen(screenId) {
+  if (screenId === "catalogScreen") return "/catalog";
+  if (screenId === "historyScreen") return "/history";
+  return "/";
+}
+
 function switchScreen(screenId, pushUrl = true) {
-  const target = screenId === "catalogScreen" ? "catalogScreen" : "oltpScreen";
+  const allowed = ["oltpScreen", "catalogScreen", "historyScreen"];
+  const target = allowed.includes(screenId) ? screenId : "oltpScreen";
   state.activeScreen = target;
 
-  $("oltpScreen").classList.toggle("hidden", target !== "oltpScreen");
-  $("oltpScreen").classList.toggle("active", target === "oltpScreen");
-  $("catalogScreen").classList.toggle("hidden", target !== "catalogScreen");
-  $("catalogScreen").classList.toggle("active", target === "catalogScreen");
+  for (const id of allowed) {
+    const el = $(id);
+    if (el) {
+      el.classList.toggle("hidden", id !== target);
+      el.classList.toggle("active", id === target);
+    }
+  }
 
   $("navOltpBtn").classList.toggle("active", target === "oltpScreen");
   $("navCatalogBtn").classList.toggle("active", target === "catalogScreen");
+  $("navHistoryBtn").classList.toggle("active", target === "historyScreen");
+
+  // Keep live pills hidden on /history while preserving right grid track for dead-center nav
+  const isHistory = target === "historyScreen";
+  $("engineStatus").classList.toggle("hidden", isHistory);
+  $("phaseBadge").classList.toggle("hidden", isHistory);
 
   if (pushUrl) {
-    const nextPath = target === "catalogScreen" ? "/catalog" : "/";
+    const nextPath = pathForScreen(target);
     if (window.location.pathname !== nextPath) {
       window.history.pushState({ screen: target }, "", nextPath);
     }
   }
 
-  document.title =
-    target === "catalogScreen"
-      ? "Catalog ETL — Pagila Workload Simulator"
-      : "Renting OLTP — Pagila Workload Simulator";
+  const titles = {
+    oltpScreen: "Renting OLTP — Pagila Workload Simulator",
+    catalogScreen: "Catalog ETL — Pagila Workload Simulator",
+    historyScreen: "History & Compare — Pagila Workload Simulator",
+  };
+  document.title = titles[target];
 
-  // Resize Chart.js canvases after un-hiding their container
   requestAnimationFrame(() => {
     if (target === "oltpScreen") {
       if (state.tpsChart) state.tpsChart.resize();
-      if (state.latencyChart) state.latencyChart.resize();
-    } else {
+      if (state.ioWalChart) state.ioWalChart.resize();
+    } else if (target === "catalogScreen") {
       if (state.etlThroughputChart) state.etlThroughputChart.resize();
       if (state.etlPgImpactChart) state.etlPgImpactChart.resize();
     }
   });
 
   if (target === "catalogScreen") {
-    loadCatalogBatches();
     apiFetch("/api/catalog/status")
       .then((d) => renderCatalogState(d.etl, d.pending_staged_count, d.tmdb_configured))
       .catch(() => {});
+  } else if (target === "historyScreen") {
+    loadRuns();
+    loadCatalogBatches();
   }
 }
 
 /* --------------------------------------------------------------------------
- * Chart.js Setup (shared dark DBA theme)
+ * Chart.js Setup (real PostgreSQL 18 metrics — no p50/p95/p99 charts)
  * -------------------------------------------------------------------------- */
 function buildChartOptions(y1Color) {
   return {
@@ -205,9 +253,29 @@ function initCharts() {
           pointHoverRadius: 3,
         },
         {
-          label: "Workers",
+          label: "Active",
           data: [],
           borderColor: "#38bdf8",
+          borderWidth: 2,
+          tension: 0.2,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+          yAxisID: "y1",
+        },
+        {
+          label: "Waiting",
+          data: [],
+          borderColor: "#f59e0b",
+          borderWidth: 2,
+          tension: 0.2,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+          yAxisID: "y1",
+        },
+        {
+          label: "Blocked",
+          data: [],
+          borderColor: "#ef4444",
           borderWidth: 2,
           borderDash: [4, 4],
           tension: 0.2,
@@ -220,46 +288,44 @@ function initCharts() {
     options: buildChartOptions("#38bdf8"),
   });
 
-  state.latencyChart = new Chart($("latencyChart"), {
+  state.ioWalChart = new Chart($("ioWalChart"), {
     type: "line",
     data: {
       labels: [],
       datasets: [
         {
-          label: "p50 (ms)",
-          data: [],
-          borderColor: "#38bdf8",
-          backgroundColor: "rgba(56, 189, 248, 0.08)",
-          borderWidth: 2,
-          fill: true,
-          tension: 0.28,
-          pointRadius: 0,
-          pointHoverRadius: 3,
-        },
-        {
-          label: "p95 (ms)",
-          data: [],
-          borderColor: "#f59e0b",
-          backgroundColor: "rgba(245, 158, 11, 0.08)",
-          borderWidth: 2,
-          fill: true,
-          tension: 0.28,
-          pointRadius: 0,
-          pointHoverRadius: 3,
-        },
-        {
-          label: "p99 (ms)",
-          data: [],
-          borderColor: "#ef4444",
-          borderWidth: 2,
-          tension: 0.28,
-          pointRadius: 0,
-          pointHoverRadius: 3,
-        },
-        {
-          label: "WAL KB/s",
+          label: "OLTP WAL (KB/s)",
           data: [],
           borderColor: "#a855f7",
+          backgroundColor: "rgba(168, 85, 247, 0.12)",
+          borderWidth: 2,
+          fill: true,
+          tension: 0.28,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+        },
+        {
+          label: "IO Read (KB/s)",
+          data: [],
+          borderColor: "#38bdf8",
+          borderWidth: 2,
+          tension: 0.28,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+        },
+        {
+          label: "IO Write (KB/s)",
+          data: [],
+          borderColor: "#22c55e",
+          borderWidth: 2,
+          tension: 0.28,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+        },
+        {
+          label: "Evictions/s",
+          data: [],
+          borderColor: "#f59e0b",
           borderWidth: 2,
           borderDash: [4, 4],
           tension: 0.28,
@@ -269,14 +335,8 @@ function initCharts() {
         },
       ],
     },
-    options: buildChartOptions("#c084fc"),
+    options: buildChartOptions("#fbbf24"),
   });
-
-  initCatalogCharts();
-}
-
-function initCatalogCharts() {
-  if (typeof Chart === "undefined") return;
 
   state.etlThroughputChart = new Chart($("etlThroughputChart"), {
     type: "line",
@@ -327,7 +387,7 @@ function initCatalogCharts() {
       labels: [],
       datasets: [
         {
-          label: "WAL (KB/s)",
+          label: "Catalog WAL (KB/s)",
           data: [],
           borderColor: "#a855f7",
           backgroundColor: "rgba(168, 85, 247, 0.12)",
@@ -338,9 +398,18 @@ function initCatalogCharts() {
           pointHoverRadius: 3,
         },
         {
-          label: "Catalog Workers",
+          label: "Catalog I/O (KB/s)",
           data: [],
           borderColor: "#38bdf8",
+          borderWidth: 2,
+          tension: 0.28,
+          pointRadius: 0,
+          pointHoverRadius: 3,
+        },
+        {
+          label: "Waiting Sessions",
+          data: [],
+          borderColor: "#f59e0b",
           borderWidth: 2,
           borderDash: [4, 4],
           stepped: true,
@@ -350,25 +419,27 @@ function initCatalogCharts() {
         },
       ],
     },
-    options: buildChartOptions("#38bdf8"),
+    options: buildChartOptions("#fbbf24"),
   });
 }
 
 function updateCharts(series) {
-  if (!state.tpsChart || !state.latencyChart || !Array.isArray(series)) return;
+  if (!state.tpsChart || !state.ioWalChart || !Array.isArray(series)) return;
   const labels = series.map((p) => `${Math.round(p.elapsed_s)}s`);
 
   state.tpsChart.data.labels = labels;
   state.tpsChart.data.datasets[0].data = series.map((p) => p.tps);
-  state.tpsChart.data.datasets[1].data = series.map((p) => p.workers);
+  state.tpsChart.data.datasets[1].data = series.map((p) => p.active_sessions ?? p.workers ?? 0);
+  state.tpsChart.data.datasets[2].data = series.map((p) => p.waiting_sessions ?? 0);
+  state.tpsChart.data.datasets[3].data = series.map((p) => p.blocked_sessions ?? 0);
   state.tpsChart.update("none");
 
-  state.latencyChart.data.labels = labels;
-  state.latencyChart.data.datasets[0].data = series.map((p) => p.p50_ms);
-  state.latencyChart.data.datasets[1].data = series.map((p) => p.p95_ms);
-  state.latencyChart.data.datasets[2].data = series.map((p) => p.p99_ms);
-  state.latencyChart.data.datasets[3].data = series.map((p) => p.wal_kb_s);
-  state.latencyChart.update("none");
+  state.ioWalChart.data.labels = labels;
+  state.ioWalChart.data.datasets[0].data = series.map((p) => p.wal_kb_s ?? 0);
+  state.ioWalChart.data.datasets[1].data = series.map((p) => p.io_read_kb_s ?? 0);
+  state.ioWalChart.data.datasets[2].data = series.map((p) => p.io_write_kb_s ?? 0);
+  state.ioWalChart.data.datasets[3].data = series.map((p) => p.evictions_per_sec ?? 0);
+  state.ioWalChart.update("none");
 }
 
 function updateCatalogCharts(series) {
@@ -382,9 +453,471 @@ function updateCatalogCharts(series) {
   state.etlThroughputChart.update("none");
 
   state.etlPgImpactChart.data.labels = labels;
-  state.etlPgImpactChart.data.datasets[0].data = series.map((p) => p.wal_kb_s);
-  state.etlPgImpactChart.data.datasets[1].data = series.map((p) => p.catalog_workers);
+  state.etlPgImpactChart.data.datasets[0].data = series.map((p) => p.wal_kb_s ?? 0);
+  state.etlPgImpactChart.data.datasets[1].data = series.map(
+    (p) => p.io_total_kb_s ?? ((p.io_read_kb_s ?? 0) + (p.io_write_kb_s ?? 0))
+  );
+  state.etlPgImpactChart.data.datasets[2].data = series.map((p) => p.waiting_sessions ?? 0);
   state.etlPgImpactChart.update("none");
+}
+
+/* --------------------------------------------------------------------------
+ * Shared PostgreSQL 18 Deep DBA Monitor Renderers (both live screens)
+ * -------------------------------------------------------------------------- */
+function renderMonitorTabs(prefix, monitor, backendIoTotals, workloadApp) {
+  if (!monitor) return;
+  const waitsEl = $(`${prefix}WaitsContent`);
+  const ioEl = $(`${prefix}IoContent`);
+  const memEl = $(`${prefix}MemContent`);
+
+  const chains = monitor.blocking_chains || [];
+  const waits = monitor.wait_events || [];
+  const locks = monitor.locks || [];
+  const sessions = monitor.sessions || [];
+  const cp = monitor.checkpointer || {};
+  const bg = monitor.bgwriter || {};
+  const mem = monitor.memory || {};
+  const vac = monitor.vacuum_tx || {};
+  const storage = monitor.storage || {};
+  const bc = monitor.buffercache || {};
+  const pgIo = monitor.pg_stat_io || {};
+
+  // Update tab alert badges
+  setTabBadge(
+    `${prefix}WaitsBadge`,
+    chains.length > 0 ? `${chains.length} blk` : "",
+    chains.length > 0 ? "" : ""
+  );
+  setTabBadge(
+    `${prefix}IoBadge`,
+    cp.available && Number(cp.num_requested || 0) > 0 ? "req ckpt" : "",
+    "warn"
+  );
+  setTabBadge(
+    `${prefix}MemBadge`,
+    Number(mem.temp_files || 0) > 0 ? "spills" : "",
+    "warn"
+  );
+
+  // --- Tab 1: Waits & Blocks ---
+  const chainsHtml = chains.length
+    ? chains
+        .map(
+          (c) => `<div class="chain-alert">
+            <div class="chain-title">
+              <span>Blocking Chain Detected (pg_blocking_pids)</span>
+              <span>${(c.victim_pids || []).length} waiting &middot; ${fmtNum(c.blocker_age_s, 1)}s</span>
+            </div>
+            <div class="chain-grid">
+              <div class="chain-node">
+                <div><strong>Blocker PID ${c.blocker_pid}</strong> ${renderStatusBadge(c.blocker_state)}</div>
+                <div class="hint">${escapeHtml(c.blocker_app || "-")} &middot; held ${fmtNum(c.blocker_age_s, 1)}s</div>
+                <div class="chain-sql">${escapeHtml(c.blocker_query || "")}</div>
+              </div>
+              <div class="chain-arrow">&larr; blocks &larr;</div>
+              <div class="chain-node">
+                <div><strong>Blocked PIDs: ${(c.victim_pids || []).join(", ")}</strong> <span class="tab-badge">${escapeHtml(c.victim_wait || "Lock")}</span></div>
+                <div class="chain-sql">${escapeHtml(c.victim_query || "")}</div>
+              </div>
+            </div>
+          </div>`
+        )
+        .join("")
+    : `<div class="monitor-box"><span class="pill pill-ok">CLEAR</span> <span class="hint">No active blocking chains in <code>pg_blocking_pids(pid)</code>.</span></div>`;
+
+  const totalWaitCount = waits.reduce((acc, w) => acc + Number(w.count || 0), 0) || 1;
+  const waitsHtml = waits.length
+    ? waits
+        .map((w) => {
+          const pct = Math.min(100, Math.round((Number(w.count || 0) / totalWaitCount) * 100));
+          const fillCls = w.wait_event_type === "Lock" ? "err" : w.wait_event_type === "LWLock" ? "warn" : "";
+          return `<div>
+            <div class="wait-row-head">
+              <span><code>${escapeHtml(w.wait_event_type)}:${escapeHtml(w.wait_event)}</code></span>
+              <span class="num"><strong>${fmtInt(w.count)}</strong></span>
+            </div>
+            <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${pct}%"></div></div>
+          </div>`;
+        })
+        .join("")
+    : `<div class="empty">No active sessions right now.</div>`;
+
+  const locksRows = locks.length
+    ? locks
+        .map(
+          (l) => `<tr>
+            <td><code>${escapeHtml(l.mode)}</code></td>
+            <td class="hint">${escapeHtml(l.relations || "-")}</td>
+            <td class="num">${fmtInt(l.granted_count)}</td>
+            <td class="num ${Number(l.waiting_count) > 0 ? "delta-bad" : ""}">${fmtInt(l.waiting_count)}</td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="4" class="empty">No locks captured.</td></tr>`;
+
+  const sessRows = sessions.length
+    ? sessions
+        .map((s) => {
+          const isMatch = s.application_name === workloadApp;
+          const blks = s.blocking_pids || [];
+          const blkText = blks.length > 0 ? `by ${blks.join(",")}` : "-";
+          const waitText = s.wait_event_type ? `${s.wait_event_type}:${s.wait_event}` : "CPU / Running";
+          return `<tr class="${isMatch ? "highlight-row" : ""}">
+            <td class="num">${s.pid}</td>
+            <td>${escapeHtml(s.application_name || "-")}</td>
+            <td>${renderStatusBadge(s.state)}</td>
+            <td><code>${escapeHtml(waitText)}</code></td>
+            <td class="num">${fmtNum(s.tx_age_s, 1)}s</td>
+            <td class="${blks.length > 0 ? "delta-bad" : "hint"}">${escapeHtml(blkText)}</td>
+            <td class="sql-cell">${escapeHtml(s.query || "")}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7" class="empty">No other active database sessions.</td></tr>`;
+
+  waitsEl.innerHTML = `
+    ${chainsHtml}
+    <div class="monitor-grid-2">
+      <div class="monitor-box">
+        <div class="monitor-box-head"><h4>Wait Events (pg_stat_activity)</h4><span class="hint">active sessions</span></div>
+        <div class="wait-list">${waitsHtml}</div>
+      </div>
+      <div class="monitor-box">
+        <div class="monitor-box-head"><h4>Lock Mode Summary (pg_locks)</h4><span class="hint">held vs waiting</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Mode</th><th>Relations</th><th class="num">Held</th><th class="num">Wait</th></tr></thead>
+            <tbody>${locksRows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="monitor-box">
+      <div class="monitor-box-head">
+        <h4>Live Sessions (pg_stat_activity)</h4>
+        <span class="hint">Highlighted: <code>${escapeHtml(workloadApp)}</code></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">PID</th><th>Application</th><th>State</th><th>Wait Event</th><th class="num">Tx Age</th><th>Blocking</th><th>SQL</th></tr></thead>
+          <tbody>${sessRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  // --- Tab 2: I/O & Checkpoints ---
+  const bIo = backendIoTotals && backendIoTotals.io_source === "backend" ? backendIoTotals : null;
+  const ioRows = pgIo.rows || [];
+  const ioTableRows = ioRows.length
+    ? ioRows
+        .map(
+          (r) => `<tr>
+            <td>${escapeHtml(r.backend_type)}</td>
+            <td><code>${escapeHtml(r.object)}</code></td>
+            <td><code>${escapeHtml(r.context)}</code></td>
+            <td class="num">${fmtInt(r.reads)} (${fmtBytes(r.read_bytes)})</td>
+            <td class="num">${fmtInt(r.writes)} (${fmtBytes(r.write_bytes)})</td>
+            <td class="num">${fmtInt(r.extends)}</td>
+            <td class="num">${fmtInt(r.hits)}</td>
+            <td class="num ${Number(r.evictions) > 1000 ? "delta-bad" : ""}">${fmtInt(r.evictions)}</td>
+            <td class="num">${fmtInt(r.fsyncs)}</td>
+            <td class="num">${fmtNum(r.read_time_ms, 1)} / ${fmtNum(r.write_time_ms, 1)}</td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="10" class="empty">${escapeHtml(pgIo.error || "No pg_stat_io rows recorded yet.")}</td></tr>`;
+
+  ioEl.innerHTML = `
+    <div class="monitor-box">
+      <div class="monitor-box-head">
+        <h4>Isolated Per-Workload I/O &mdash; pg_stat_get_backend_io(pid)</h4>
+        <span class="pill pill-ok"><code>${escapeHtml(workloadApp)}</code></span>
+      </div>
+      ${
+        bIo
+          ? `<div class="mini-metrics">
+              <div class="mini-metric"><div class="mini-metric-label">Reads / Bytes</div><div class="mini-metric-val">${fmtInt(bIo.reads)} / ${fmtBytes(bIo.read_bytes)}</div></div>
+              <div class="mini-metric"><div class="mini-metric-label">Writes / Bytes</div><div class="mini-metric-val">${fmtInt(bIo.writes)} / ${fmtBytes(bIo.write_bytes)}</div></div>
+              <div class="mini-metric"><div class="mini-metric-label">Extends</div><div class="mini-metric-val">${fmtInt(bIo.extends)} (${fmtBytes(bIo.extend_bytes)})</div></div>
+              <div class="mini-metric"><div class="mini-metric-label">Buffer Hits</div><div class="mini-metric-val">${fmtInt(bIo.hits)}</div></div>
+              <div class="mini-metric"><div class="mini-metric-label">Evictions</div><div class="mini-metric-val ${Number(bIo.evictions) > 500 ? "warn" : ""}">${fmtInt(bIo.evictions)}</div></div>
+              <div class="mini-metric"><div class="mini-metric-label">R / W Time (ms)</div><div class="mini-metric-val">${fmtNum(bIo.read_time_ms, 1)} / ${fmtNum(bIo.write_time_ms, 1)}</div></div>
+            </div>`
+          : `<div class="hint">Start a ${escapeHtml(workloadApp)} run/batch to accumulate isolated per-backend I/O deltas.</div>`
+      }
+    </div>
+    <div class="monitor-grid-2">
+      <div class="monitor-box">
+        <div class="monitor-box-head">
+          <h4>Checkpointer (pg_stat_checkpointer)</h4>
+          <span class="pill ${Number(cp.num_requested || 0) > 0 ? "pill-warn" : "pill-ok"}">${Number(cp.num_requested || 0) > 0 ? "Requested spikes" : "Timed"}</span>
+        </div>
+        ${
+          cp.available
+            ? `<div class="mini-metrics">
+                <div class="mini-metric"><div class="mini-metric-label">num_timed</div><div class="mini-metric-val">${fmtInt(cp.num_timed)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">num_requested</div><div class="mini-metric-val ${Number(cp.num_requested) > 0 ? "warn" : ""}">${fmtInt(cp.num_requested)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">buffers_written</div><div class="mini-metric-val">${fmtInt(cp.buffers_written)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">write_time</div><div class="mini-metric-val">${fmtNum(cp.write_time_ms, 1)} ms</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">sync_time</div><div class="mini-metric-val">${fmtNum(cp.sync_time_ms, 1)} ms</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">slru_written</div><div class="mini-metric-val">${fmtInt(cp.slru_written)}</div></div>
+              </div>`
+            : `<div class="hint">${escapeHtml(cp.error || "pg_stat_checkpointer unavailable")}</div>`
+        }
+      </div>
+      <div class="monitor-box">
+        <div class="monitor-box-head"><h4>BGWriter (pg_stat_bgwriter)</h4><span class="pill pill-muted">PG 17/18</span></div>
+        ${
+          bg.available
+            ? `<div class="mini-metrics">
+                <div class="mini-metric"><div class="mini-metric-label">buffers_clean</div><div class="mini-metric-val">${fmtInt(bg.buffers_clean)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">maxwritten_clean</div><div class="mini-metric-val ${Number(bg.maxwritten_clean) > 0 ? "warn" : ""}">${fmtInt(bg.maxwritten_clean)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">buffers_alloc</div><div class="mini-metric-val">${fmtInt(bg.buffers_alloc)}</div></div>
+              </div>
+              <p class="hint" style="margin:8px 0 0;">Non-zero <code>maxwritten_clean</code> means BGWriter hit <code>bgwriter_lru_maxpages</code> before cleaning enough buffers.</p>`
+            : `<div class="hint">${escapeHtml(bg.error || "pg_stat_bgwriter unavailable")}</div>`
+        }
+      </div>
+    </div>
+    <div class="monitor-box">
+      <div class="monitor-box-head"><h4>Cluster I/O Matrix (pg_stat_io)</h4><span class="hint">PG 18 byte columns &amp; track_io_timing</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Backend Type</th><th>Object</th><th>Context</th><th class="num">Reads (Bytes)</th><th class="num">Writes (Bytes)</th><th class="num">Extends</th><th class="num">Hits</th><th class="num">Evictions</th><th class="num">Fsyncs</th><th class="num">R / W (ms)</th></tr></thead>
+          <tbody>${ioTableRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  // --- Tab 3: Memory, Storage & Vacuum ---
+  const bcHtml = bc.available
+    ? `<div class="hint" style="margin-bottom:8px;"><strong>${fmtNum(bc.used_pct, 1)}%</strong> of ${fmtNum(bc.total_mb, 0)} MB used &middot; <strong>${fmtNum(bc.dirty_pct, 1)}%</strong> dirty buffers</div>
+       <div class="progress-track" style="margin-bottom:10px;"><div class="progress-fill" style="width:${Math.min(100, Number(bc.used_pct || 0))}%"></div></div>
+       <div class="table-wrap"><table>
+         <thead><tr><th>Relation in RAM</th><th class="num">RAM (MB)</th><th class="num">Dirty %</th></tr></thead>
+         <tbody>${(bc.top_relations || []).map((r) => `<tr><td><code>${escapeHtml(r.relation_name)}</code></td><td class="num">${fmtNum(r.ram_mb, 2)}</td><td class="num">${fmtNum(r.dirty_pct, 1)}%</td></tr>`).join("") || `<tr><td colspan="3" class="empty">No cached relations found.</td></tr>`}</tbody>
+       </table></div>`
+    : `<div class="hint-box">${escapeHtml(bc.hint || "Optional extension pg_buffercache is not installed.")}</div>`;
+
+  const walDir = storage.wal_dir || {};
+  const walDirHtml = walDir.available
+    ? `<div class="mini-metrics" style="margin-bottom:10px;">
+         <div class="mini-metric"><div class="mini-metric-label">Database Size</div><div class="mini-metric-val">${escapeHtml(storage.database_size_pretty || "-")}</div></div>
+         <div class="mini-metric"><div class="mini-metric-label">pg_wal Files</div><div class="mini-metric-val">${fmtInt(walDir.file_count)}</div></div>
+         <div class="mini-metric"><div class="mini-metric-label">pg_wal Total</div><div class="mini-metric-val">${escapeHtml(walDir.total_pretty || "-")}</div></div>
+       </div>`
+    : `<div class="mini-metrics" style="margin-bottom:10px;">
+         <div class="mini-metric"><div class="mini-metric-label">Database Size</div><div class="mini-metric-val">${escapeHtml(storage.database_size_pretty || "-")}</div></div>
+       </div>
+       <div class="hint-box" style="margin-bottom:10px;">${escapeHtml(walDir.hint || "pg_ls_waldir() permission not granted.")}</div>`;
+
+  const activeVacs = vac.active_vacuums || [];
+  const vacProgressHtml = activeVacs.length
+    ? activeVacs
+        .map(
+          (v) => `<div class="vac-item" style="margin-bottom:8px;">
+            <div class="wait-row-head">
+              <span><strong>PID ${v.pid}</strong> &middot; <code>${escapeHtml(v.relation_name)}</code> (${escapeHtml(v.phase)})</span>
+              <span class="num"><strong>${fmtNum(v.progress_pct, 1)}%</strong></span>
+            </div>
+            <div class="progress-track"><div class="progress-fill warn" style="width:${Math.min(100, Number(v.progress_pct || 0))}%"></div></div>
+            <div class="hint" style="margin-top:4px;">Pages: ${fmtInt(v.heap_blks_scanned)} / ${fmtInt(v.heap_blks_total)} &middot; Vacuumed: ${fmtInt(v.heap_blks_vacuumed)} &middot; Idx passes: ${fmtInt(v.index_vacuum_count)}</div>
+          </div>`
+        )
+        .join("")
+    : `<div class="hint" style="margin-bottom:8px;">No active <code>pg_stat_progress_vacuum</code> workers right now.</div>`;
+
+  const deadRows = (vac.dead_tables || [])
+    .map(
+      (t) => `<tr>
+        <td><code>${escapeHtml(t.table_name)}</code></td>
+        <td class="num">${fmtInt(t.n_live_tup)}</td>
+        <td class="num">${fmtInt(t.n_dead_tup)}</td>
+        <td class="num ${Number(t.dead_tuple_pct) >= 15 ? "delta-bad" : ""}">${fmtNum(t.dead_tuple_pct, 1)}%</td>
+        <td class="hint">${escapeHtml(t.last_vacuum ? String(t.last_vacuum).slice(0, 19) : "never")}</td>
+      </tr>`
+    )
+    .join("");
+
+  const topTblRows = (storage.top_tables || [])
+    .map(
+      (t) => `<tr>
+        <td><code>${escapeHtml(t.table_name)}</code></td>
+        <td class="num">${escapeHtml(t.heap_pretty)}</td>
+        <td class="num">${escapeHtml(t.index_pretty)}</td>
+        <td class="num"><strong>${escapeHtml(t.total_pretty)}</strong></td>
+      </tr>`
+    )
+    .join("");
+
+  const xidPct = Number(vac.xid_wraparound_pct || 0);
+  memEl.innerHTML = `
+    <div class="monitor-grid-2">
+      <div class="monitor-box">
+        <div class="monitor-box-head"><h4>Memory &amp; Temp Spills</h4></div>
+        <div class="mini-metrics" style="margin-bottom:12px;">
+          <div class="mini-metric"><div class="mini-metric-label">temp_files</div><div class="mini-metric-val ${Number(mem.temp_files) > 0 ? "err" : ""}">${fmtInt(mem.temp_files)}</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">temp_bytes</div><div class="mini-metric-val ${Number(mem.temp_bytes) > 0 ? "err" : ""}">${fmtBytes(mem.temp_bytes)}</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">wal_buffers_full</div><div class="mini-metric-val ${Number(mem.wal_buffers_full) > 0 ? "warn" : ""}">${fmtInt(mem.wal_buffers_full)}</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">Cache Hit Ratio</div><div class="mini-metric-val">${mem.cache_hit_ratio !== null && mem.cache_hit_ratio !== undefined ? fmtNum(mem.cache_hit_ratio, 2) + "%" : "-"}</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">Deadlocks</div><div class="mini-metric-val ${Number(mem.deadlocks) > 0 ? "err" : ""}">${fmtInt(mem.deadlocks)}</div></div>
+        </div>
+        <div class="monitor-box-head"><h4>pg_buffercache RAM Breakdown</h4></div>
+        ${bcHtml}
+      </div>
+      <div class="monitor-box">
+        <div class="monitor-box-head">
+          <h4>Autovacuum &amp; Transaction Health</h4>
+          <span class="pill ${xidPct > 50 ? "pill-warn" : "pill-ok"}">XID: ${fmtNum(xidPct, 2)}% of 2B</span>
+        </div>
+        <div class="mini-metrics" style="margin-bottom:8px;">
+          <div class="mini-metric"><div class="mini-metric-label">Oldest Open Tx</div><div class="mini-metric-val ${Number(vac.oldest_open_tx_s) > 30 ? "err" : ""}">${fmtNum(vac.oldest_open_tx_s, 1)}s</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">Oldest Idle-in-Tx</div><div class="mini-metric-val ${Number(vac.oldest_idle_in_tx_s) > 10 ? "err" : ""}">${fmtNum(vac.oldest_idle_in_tx_s, 1)}s</div></div>
+          <div class="mini-metric"><div class="mini-metric-label">age(datfrozenxid)</div><div class="mini-metric-val">${vac.xid_age !== null && vac.xid_age !== undefined ? fmtInt(vac.xid_age) : "-"}</div></div>
+        </div>
+        <div class="progress-track" style="margin-bottom:10px;"><div class="progress-fill ok" style="width:${Math.max(2, Math.min(100, xidPct))}%"></div></div>
+        ${vacProgressHtml}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Table</th><th class="num">Live</th><th class="num">Dead</th><th class="num">Dead %</th><th>Last Vacuum</th></tr></thead>
+            <tbody>${deadRows || `<tr><td colspan="5" class="empty">No user table tuple stats yet.</td></tr>`}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="monitor-box">
+      <div class="monitor-box-head"><h4>Storage &amp; WAL Footprint</h4></div>
+      ${walDirHtml}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Relation</th><th class="num">Heap</th><th class="num">Index</th><th class="num">Total</th></tr></thead>
+          <tbody>${topTblRows || `<tr><td colspan="4" class="empty">No storage stats yet.</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function renderSettingsPanel(prefix) {
+  const container = $(`${prefix}SettingsContent`);
+  if (!container) return;
+  const data = state.dbSettings;
+  if (!data) {
+    container.innerHTML = `<div class="empty">Loading pg_settings...</div>`;
+    return;
+  }
+
+  const modCount = Number(data.modified_count || 0);
+  setTabBadge("oltpSettingsBadge", modCount > 0 ? `${modCount} modified` : "", "info");
+  setTabBadge("catSettingsBadge", modCount > 0 ? `${modCount} modified` : "", "info");
+
+  if (!data.available) {
+    container.innerHTML = `<div class="hint-box">${escapeHtml(data.error || "Unable to read pg_settings.")}</div>`;
+    return;
+  }
+
+  const f = state.settingsFilter[prefix];
+  const cats = ["All", ...(data.categories || [])];
+  const q = f.search.trim().toLowerCase();
+  const filtered = (data.settings || []).filter((s) => {
+    if (f.category !== "All" && s.category !== f.category) return false;
+    if (f.modifiedOnly && !s.modified) return false;
+    if (q && !`${s.name} ${s.category} ${s.source_display} ${s.hint}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const rowsHtml = filtered.length
+    ? filtered
+        .map(
+          (s) => `<tr>
+            <td><code>${escapeHtml(s.name)}</code>${s.modified ? `<span class="modified-pill">MODIFIED</span>` : ""}</td>
+            <td class="hint">${escapeHtml(s.category)}</td>
+            <td class="num"><strong>${escapeHtml(s.display_value)}</strong></td>
+            <td class="num hint">${escapeHtml(s.display_boot_val)}</td>
+            <td class="hint">${escapeHtml(s.source_display)} <code>(${escapeHtml(s.context)})</code></td>
+            <td class="sql-cell">${escapeHtml(s.hint)}</td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="6" class="empty">No matching PostgreSQL variables.</td></tr>`;
+
+  container.innerHTML = `
+    <div class="settings-toolbar">
+      <div class="cat-pills">
+        ${cats
+          .map(
+            (c) => `<button type="button" class="cat-pill${f.category === c ? " active" : ""}" data-settings-prefix="${prefix}" data-settings-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`
+          )
+          .join("")}
+      </div>
+      <span class="pill pill-muted">READ-ONLY &middot; pagila_sim never runs ALTER SYSTEM</span>
+    </div>
+    <div class="settings-filter-row">
+      <input type="text" id="${prefix}SettingsSearch" placeholder="Search variable name, source, or DBA hint..." value="${escapeHtml(f.search)}" />
+      <label class="check-label">
+        <input type="checkbox" id="${prefix}SettingsModOnly" ${f.modifiedOnly ? "checked" : ""} />
+        Modified only (<code>setting != boot_val</code>)
+      </label>
+      <button type="button" class="btn btn-secondary btn-sm" id="${prefix}SettingsRefresh">Refresh</button>
+      <span class="hint">${filtered.length} of ${data.total_count} shown</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Variable</th><th>Category</th><th class="num">Current Value</th><th class="num">Default (boot_val)</th><th>Source / Context</th><th>DBA Hint</th></tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+
+  container.querySelectorAll("[data-settings-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.settingsFilter[prefix].category = btn.dataset.settingsCat;
+      renderSettingsPanel(prefix);
+    });
+  });
+
+  const searchInput = $(`${prefix}SettingsSearch`);
+  if (searchInput) {
+    searchInput.addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.settingsFilter[prefix].search = e.target.value;
+      renderSettingsPanel(prefix);
+      const next = $(`${prefix}SettingsSearch`);
+      if (next) {
+        next.focus();
+        next.setSelectionRange(pos, pos);
+      }
+    });
+  }
+
+  const modCheck = $(`${prefix}SettingsModOnly`);
+  if (modCheck) {
+    modCheck.addEventListener("change", (e) => {
+      state.settingsFilter[prefix].modifiedOnly = e.target.checked;
+      renderSettingsPanel(prefix);
+    });
+  }
+
+  const refBtn = $(`${prefix}SettingsRefresh`);
+  if (refBtn) {
+    refBtn.addEventListener("click", () => loadDbSettings());
+  }
+}
+
+async function loadDbSettings() {
+  try {
+    state.dbSettings = await apiFetch("/api/db/settings");
+    renderSettingsPanel("oltp");
+    renderSettingsPanel("cat");
+  } catch (err) {
+    state.dbSettings = { available: false, error: err.message, settings: [], modified_count: 0 };
+    renderSettingsPanel("oltp");
+    renderSettingsPanel("cat");
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -414,12 +947,7 @@ function updateWeightsTotal() {
   const el = $("weightsTotal");
   if (!el) return;
   const w = readWeightInputs();
-  const total =
-    w.browse_films +
-    w.check_inventory +
-    w.checkout +
-    w.return_rental +
-    w.update_customer;
+  const total = w.browse_films + w.check_inventory + w.checkout + w.return_rental + w.update_customer;
   el.textContent = `Total: ${total}`;
 }
 
@@ -439,7 +967,7 @@ function renderEngineState(engine) {
 
   const statusEl = $("engineStatus");
   statusEl.textContent = engine.status.toUpperCase();
-  statusEl.className = `pill pill-${engine.status === "running" ? "running" : engine.status === "paused" ? "paused" : "idle"}`;
+  statusEl.className = `pill pill-${engine.status === "running" ? "running" : engine.status === "paused" ? "paused" : "idle"}${state.activeScreen === "historyScreen" ? " hidden" : ""}`;
 
   const spikeNote = engine.spike_remaining_seconds > 0 ? ` | spike ${engine.spike_remaining_seconds}s` : "";
   $("phaseBadge").textContent = `Phase: ${engine.current_phase || "idle"}${spikeNote}`;
@@ -469,32 +997,41 @@ function renderEngineState(engine) {
   const pgLatest = engine.pg_latest || {};
   const pgDelta = engine.pg_delta || {};
   const act = pgLatest.activity || {};
+  const mon = engine.pg_monitor;
+  const sessSum = (mon && mon.sessions_summary) || {};
+  const waitEvents = (mon && mon.wait_events) || [];
+  const mem = (mon && mon.memory) || {};
 
   $("kpiTps").textContent = fmtNum(win.tps ?? overall.tps ?? 0, 1);
-  $("kpiTotalOps").textContent = `Total: ${fmtInt(overall.count || 0)} ops`;
-  $("kpiLatency").textContent = `${fmtNum(win.p50_ms, 1)} / ${fmtNum(win.p95_ms, 1)} / ${fmtNum(win.p99_ms, 1)} ms`;
-  $("kpiElapsed").textContent = `Elapsed: ${metrics.elapsed_seconds || 0}s${engine.run_id ? ` (Run #${engine.run_id})` : ""}`;
+  $("kpiTotalOps").textContent = `Total: ${fmtInt(overall.count || 0)} ops | ${metrics.elapsed_seconds || 0}s`;
+
+  const wCount = sessSum.waiting ?? act.waiting ?? 0;
+  const bCount = sessSum.blocked ?? 0;
+  $("kpiWaitsBlocks").textContent = `${fmtInt(wCount)} wait / ${fmtInt(bCount)} blk`;
+  const topNonCpu = waitEvents.find((w) => w.wait_event_type !== "CPU");
+  $("kpiTopWait").textContent = topNonCpu
+    ? `Top wait: ${topNonCpu.wait_event_type}:${topNonCpu.wait_event}`
+    : "No active waits";
+
   $("kpiWorkers").textContent = `${ctrl.active_workers ?? 0} / ${ctrl.target_workers ?? 0}`;
-  $("kpiSessions").textContent = `PG active: ${act.active ?? 0} | lock waits: ${act.lock_waiting ?? 0}`;
+  $("kpiSessions").textContent = `PG active: ${sessSum.active ?? act.active ?? 0}/${sessSum.max_connections || "?"} | idle in tx: ${sessSum.idle_in_tx ?? act.idle_in_tx ?? 0}`;
+
   $("kpiWal").textContent = fmtBytes(pgDelta.wal_bytes ?? 0);
   const walParts = [`${fmtNum((engine.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`];
   if (pgDelta.wal_fpi !== null && pgDelta.wal_fpi !== undefined) {
     walParts.push(`FPI: ${fmtInt(pgDelta.wal_fpi)}`);
   }
-  if (
-    pgDelta.wal_source === "backend" &&
-    pgDelta.cluster_wal_bytes !== null &&
-    pgDelta.cluster_wal_bytes !== undefined
-  ) {
+  if (pgDelta.wal_source === "backend" && pgDelta.cluster_wal_bytes !== null && pgDelta.cluster_wal_bytes !== undefined) {
     walParts.push(`Cluster: ${fmtBytes(pgDelta.cluster_wal_bytes)}`);
   }
   $("kpiWalRate").textContent = walParts.join(" | ");
 
   const cacheHit = pgDelta.cache_hit_ratio ?? (pgLatest.database || {}).cache_hit_ratio;
   $("kpiCacheHit").textContent = cacheHit !== null && cacheHit !== undefined ? `${fmtNum(cacheHit, 2)}%` : "-";
-  $("kpiBlksRead").textContent = `Disk reads: ${fmtInt(pgDelta.blks_read ?? 0)} blks`;
+  $("kpiIoSummary").textContent = `R: ${fmtNum((engine.io_read_bytes_per_sec || 0) / 1024, 1)} | W: ${fmtNum((engine.io_write_bytes_per_sec || 0) / 1024, 1)} KB/s | Ev: ${fmtNum(engine.evictions_per_sec || 0, 1)}/s`;
+
   $("kpiErrors").textContent = fmtInt(overall.errors || 0);
-  $("kpiInserted").textContent = `Rentals: ${fmtInt(artifacts.inserted_rentals)} | Payments: ${fmtInt(artifacts.inserted_payments)}`;
+  $("kpiInserted").textContent = `Rentals: ${fmtInt(artifacts.inserted_rentals)} | Pay: ${fmtInt(artifacts.inserted_payments)} | Temp: ${fmtBytes(mem.temp_bytes ?? 0)}`;
 
   const ops = metrics.operations || {};
   const opKeys = Object.keys(ops);
@@ -548,7 +1085,7 @@ function renderEngineState(engine) {
     partEl.innerHTML = `<div class="empty">No payment partitions found.</div>`;
   }
 
-  const tbls = (pgDelta.tables && pgDelta.tables.length > 0) ? pgDelta.tables : (pgLatest.tables || []);
+  const tbls = pgDelta.tables && pgDelta.tables.length > 0 ? pgDelta.tables : pgLatest.tables || [];
   const pgBody = $("pgTablesBody");
   if (tbls.length > 0) {
     pgBody.innerHTML = tbls
@@ -586,6 +1123,12 @@ function renderEngineState(engine) {
       .join("");
   } else {
     pgssBody.innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(pgss.hint || "No pg_stat_statements rows yet.")}</td></tr>`;
+  }
+
+  if (mon) {
+    state.latestOltpMonitor = mon;
+    state.latestOltpBackendIo = engine.backend_io_totals || null;
+    renderMonitorTabs("oltp", mon, state.latestOltpBackendIo, "pagila-sim:worker");
   }
 
   updateCharts(engine.series || []);
@@ -648,12 +1191,219 @@ async function loadStatus() {
   }
 }
 
+/* --------------------------------------------------------------------------
+ * Screen 2: Dedicated Catalog ETL Cockpit Rendering
+ * -------------------------------------------------------------------------- */
+function renderCatalogState(etl, pendingStagedCount, tmdbConfigured) {
+  if (!etl) return;
+  const prevStatus = state.catalogStatus;
+  state.catalogStatus = etl.status;
+
+  if (pendingStagedCount !== undefined && pendingStagedCount !== null) {
+    state.pendingStagedCount = pendingStagedCount;
+  }
+  if (tmdbConfigured !== undefined && tmdbConfigured !== null) {
+    state.tmdbConfigured = tmdbConfigured;
+  } else if (etl.tmdb_configured !== undefined) {
+    state.tmdbConfigured = etl.tmdb_configured;
+  }
+
+  $("navCatalogDot").classList.toggle("hidden", !etl.busy);
+
+  const keyBadge = $("tmdbKeyBadge");
+  keyBadge.textContent = state.tmdbConfigured ? "TMDB Key: Configured" : "TMDB Key: Not Set (use Wikidata)";
+  keyBadge.className = `pill ${state.tmdbConfigured ? "pill-ok" : "pill-warn"}`;
+
+  $("stagedQueueBadge").textContent = `Pending Staged: ${fmtInt(state.pendingStagedCount)}`;
+
+  const badge = $("etlStatusBadge");
+  badge.textContent = (etl.status || "idle").toUpperCase();
+  badge.className = `pill ${etl.busy ? "pill-running" : etl.status === "failed" ? "pill-warn" : "pill-idle"}`;
+
+  $("etlFetchAndLoadBtn").disabled = etl.busy;
+  $("etlStageOnlyBtn").disabled = etl.busy;
+  $("etlPromoteBtn").disabled = etl.busy || state.pendingStagedCount === 0;
+  $("etlCancelBtn").disabled = !etl.busy;
+
+  const errBox = $("etlErrorBox");
+  if (etl.error_message) {
+    errBox.textContent = `Catalog ETL error: ${etl.error_message}`;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+
+  const pgLatest = etl.pg_latest || {};
+  const pgDelta = etl.pg_delta || {};
+  const act = pgLatest.activity || {};
+  const mon = etl.pg_monitor;
+  const sessSum = (mon && mon.sessions_summary) || {};
+  const waitEvents = (mon && mon.wait_events) || [];
+  const mem = (mon && mon.memory) || {};
+  const bIo = etl.backend_io_totals || {};
+
+  $("etlStagedStat").textContent = `${fmtInt(etl.staged_count)} / ${fmtInt(etl.requested_count)}`;
+  $("etlStageRate").textContent = `Stage: ${fmtNum(etl.stage_seconds, 1)}s | Loaded: ${fmtInt(etl.loaded_films)} (${fmtNum(etl.load_rate, 1)} f/s)`;
+
+  const wCount = sessSum.waiting ?? act.waiting ?? 0;
+  const bCount = sessSum.blocked ?? 0;
+  $("etlWaitsBlocks").textContent = `${fmtInt(wCount)} wait / ${fmtInt(bCount)} blk`;
+  const topNonCpu = waitEvents.find((w) => w.wait_event_type !== "CPU");
+  $("etlTopWait").textContent = topNonCpu
+    ? `Top wait: ${topNonCpu.wait_event_type}:${topNonCpu.wait_event}`
+    : "No active waits";
+
+  $("etlWorkersStat").textContent = fmtInt(etl.active_load_workers ?? 0);
+  $("etlSessionsStat").textContent = `PG catalog: ${sessSum.catalog_workers ?? act.catalog_workers ?? 0} | waiting: ${fmtInt(wCount)}`;
+
+  const displayWal = etl.load_wal_bytes ?? pgDelta.wal_bytes ?? 0;
+  const displayFpi = etl.load_wal_fpi ?? pgDelta.wal_fpi;
+  const displayClusterWal = etl.cluster_load_wal_bytes ?? pgDelta.cluster_wal_bytes;
+  const displayWalSource = etl.wal_source === "backend" ? "backend" : pgDelta.wal_source;
+
+  $("etlWalStat").textContent = fmtBytes(displayWal);
+  const etlWalParts = [`${fmtNum((etl.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`];
+  if (displayFpi !== null && displayFpi !== undefined) {
+    etlWalParts.push(`FPI: ${fmtInt(displayFpi)}`);
+  }
+  if (displayWalSource === "backend" && displayClusterWal !== null && displayClusterWal !== undefined) {
+    etlWalParts.push(`Cluster: ${fmtBytes(displayClusterWal)}`);
+  }
+  $("etlWalRateStat").textContent = etlWalParts.join(" | ");
+
+  const cacheHit = pgDelta.cache_hit_ratio ?? (pgLatest.database || {}).cache_hit_ratio;
+  $("etlCacheHitStat").textContent = cacheHit !== null && cacheHit !== undefined ? `${fmtNum(cacheHit, 2)}%` : "-";
+  $("etlIoSummary").textContent = `R: ${fmtNum((etl.io_read_bytes_per_sec || 0) / 1024, 1)} | W: ${fmtNum((etl.io_write_bytes_per_sec || 0) / 1024, 1)} KB/s | Ext: ${fmtInt(bIo.extends ?? 0)}`;
+
+  $("etlRelatedStat").textContent = `${fmtInt(etl.loaded_actors)} actors / ${fmtInt(etl.loaded_inventory)} inv`;
+  $("etlLinksStat").textContent = `film_actor: ${fmtInt(etl.loaded_film_actors)} | Temp: ${fmtBytes(mem.temp_bytes ?? 0)}`;
+
+  if (etl.hit_api_limit) {
+    $("etlApiLimitHint").textContent = "API result limit reached for the selected year range.";
+  } else if (etl.batch_id) {
+    $("etlApiLimitHint").textContent = `Active/Last Batch #${etl.batch_id} (${etl.source})`;
+  } else {
+    $("etlApiLimitHint").textContent = "Waiting for batch...";
+  }
+
+  const recentEl = $("etlRecentTitles");
+  const titles = etl.recent_titles || [];
+  if (titles.length === 0) {
+    recentEl.innerHTML = `<div class="empty">No catalog activity yet.</div>`;
+  } else {
+    recentEl.innerHTML = titles
+      .map(
+        (t) => `<span class="title-chip ${escapeHtml(t.phase)}">[${escapeHtml(t.phase)}] ${escapeHtml(t.title)} (${t.year}) &middot; ${t.rating} &middot; ${t.actors} actors</span>`
+      )
+      .join("");
+  }
+
+  const breakdownBody = $("catRowBreakdownBody");
+  if (etl.staged_count > 0 || etl.total_prod_rows > 0) {
+    breakdownBody.innerHTML = [
+      ["workload_sim.catalog_staging", "Phase 1 (COPY)", etl.staged_count],
+      ["public.actor", "Phase 2 (Dedup Bulk)", etl.loaded_actors],
+      ["public.film", "Phase 2 (Parallel)", etl.loaded_films],
+      ["public.film_actor", "Phase 2 (Parallel)", etl.loaded_film_actors],
+      ["public.film_category", "Phase 2 (Parallel)", etl.loaded_film_categories],
+      ["public.inventory", "Phase 2 (Parallel)", etl.loaded_inventory],
+    ]
+      .map(
+        ([tbl, phase, cnt]) => `<tr>
+          <td><code>${tbl}</code></td>
+          <td>${phase}</td>
+          <td class="num">${fmtInt(cnt)}</td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  const catTbls = pgDelta.tables && pgDelta.tables.length > 0 ? pgDelta.tables : pgLatest.tables || [];
+  const catTblBody = $("catPgTablesBody");
+  if (catTbls.length > 0) {
+    catTblBody.innerHTML = catTbls
+      .map(
+        (t) => `<tr>
+          <td><code>${escapeHtml(t.table_name)}</code></td>
+          <td class="num">${fmtInt(t.seq_scan)}</td>
+          <td class="num">${fmtInt(t.idx_scan)}</td>
+          <td class="num">${fmtInt(t.n_tup_ins)}</td>
+          <td class="num">${fmtInt(t.n_tup_upd)}</td>
+          <td class="num">${fmtInt(t.n_live_tup)}</td>
+          <td class="num">${fmtInt(t.n_dead_tup)}</td>
+          <td class="num">${escapeHtml(t.table_size || "-")}</td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  const catPgss = pgLatest.pg_stat_statements || {};
+  $("catPgssHint").textContent = catPgss.hint || "";
+  const catPgssBody = $("catPgssBody");
+  if (catPgss.available && catPgss.top_queries && catPgss.top_queries.length > 0) {
+    catPgssBody.innerHTML = catPgss.top_queries
+      .map(
+        (q) => `<tr>
+          <td class="num">${fmtInt(q.calls)}</td>
+          <td class="num">${fmtNum(q.total_exec_ms, 1)}</td>
+          <td class="num">${fmtNum(q.mean_exec_ms, 2)}</td>
+          <td class="num">${fmtInt(q.rows)}</td>
+          <td class="num">${fmtInt(q.shared_blks_hit)} / ${fmtInt(q.shared_blks_read)}</td>
+          <td class="sql-cell">${escapeHtml(q.query)}</td>
+        </tr>`
+      )
+      .join("");
+  } else {
+    catPgssBody.innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(catPgss.hint || "No catalog SQL queries recorded yet.")}</td></tr>`;
+  }
+
+  if (mon) {
+    state.latestCatMonitor = mon;
+    state.latestCatBackendIo = etl.backend_io_totals || null;
+    renderMonitorTabs("cat", mon, state.latestCatBackendIo, "pagila-sim:catalog");
+  }
+
+  updateCatalogCharts(etl.series || []);
+
+  const wasBusy = prevStatus === "staging" || prevStatus === "loading" || prevStatus === "cancelling";
+  if (wasBusy && !etl.busy) {
+    loadCatalogBatches();
+    loadStatus();
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Screen 3: Dedicated History & Compare (/history)
+ * -------------------------------------------------------------------------- */
+function updateHistorySummaryCards() {
+  $("histRunsCount").textContent = fmtInt(state.runs.length);
+  $("histBatchesCount").textContent = fmtInt(state.catalogBatches.length);
+
+  const p95Vals = state.runs.map((r) => Number(r.p95_ms)).filter((v) => Number.isFinite(v) && v > 0);
+  $("histBestP95").textContent = p95Vals.length > 0 ? `${fmtNum(Math.min(...p95Vals), 2)} ms` : "-";
+
+  const loadRates = state.catalogBatches
+    .map((b) => (Number(b.load_seconds) > 0 && Number(b.loaded_films) > 0 ? Number(b.loaded_films) / Number(b.load_seconds) : 0))
+    .filter((v) => v > 0);
+  $("histBestLoadRate").textContent = loadRates.length > 0 ? `${fmtNum(Math.max(...loadRates), 1)} f/s` : "-";
+}
+
+function switchHistoryDataset(dataset) {
+  state.historyDataset = dataset === "catalog" ? "catalog" : "oltp";
+  const isOltp = state.historyDataset === "oltp";
+  $("histOltpBtn").classList.toggle("active", isOltp);
+  $("histCatBtn").classList.toggle("active", !isOltp);
+  $("histOltpPanel").classList.toggle("hidden", !isOltp);
+  $("histCatPanel").classList.toggle("hidden", isOltp);
+}
+
 async function loadRuns() {
   try {
     const data = await apiFetch("/api/runs?limit=50");
     state.runs = data.runs || [];
-    const tbody = $("runsTableBody");
+    updateHistorySummaryCards();
 
+    const tbody = $("runsTableBody");
     if (state.runs.length === 0) {
       tbody.innerHTML = `<tr><td colspan="11" class="empty">No runs recorded yet.</td></tr>`;
       return;
@@ -764,183 +1514,13 @@ async function runComparison() {
   }
 }
 
-/* --------------------------------------------------------------------------
- * Screen 2: Dedicated Catalog ETL Cockpit Rendering
- * -------------------------------------------------------------------------- */
-function renderCatalogState(etl, pendingStagedCount, tmdbConfigured) {
-  if (!etl) return;
-  const prevStatus = state.catalogStatus;
-  state.catalogStatus = etl.status;
-
-  if (pendingStagedCount !== undefined && pendingStagedCount !== null) {
-    state.pendingStagedCount = pendingStagedCount;
-  }
-  if (tmdbConfigured !== undefined && tmdbConfigured !== null) {
-    state.tmdbConfigured = tmdbConfigured;
-  } else if (etl.tmdb_configured !== undefined) {
-    state.tmdbConfigured = etl.tmdb_configured;
-  }
-
-  $("navCatalogDot").classList.toggle("hidden", !etl.busy);
-
-  const keyBadge = $("tmdbKeyBadge");
-  keyBadge.textContent = state.tmdbConfigured ? "TMDB Key: Configured" : "TMDB Key: Not Set (use Wikidata)";
-  keyBadge.className = `pill ${state.tmdbConfigured ? "pill-ok" : "pill-warn"}`;
-
-  $("stagedQueueBadge").textContent = `Pending Staged: ${fmtInt(state.pendingStagedCount)}`;
-
-  const badge = $("etlStatusBadge");
-  badge.textContent = (etl.status || "idle").toUpperCase();
-  badge.className = `pill ${
-    etl.busy ? "pill-running" : etl.status === "failed" ? "pill-warn" : "pill-idle"
-  }`;
-
-  $("etlFetchAndLoadBtn").disabled = etl.busy;
-  $("etlStageOnlyBtn").disabled = etl.busy;
-  $("etlPromoteBtn").disabled = etl.busy || state.pendingStagedCount === 0;
-  $("etlCancelBtn").disabled = !etl.busy;
-
-  const errBox = $("etlErrorBox");
-  if (etl.error_message) {
-    errBox.textContent = `Catalog ETL error: ${etl.error_message}`;
-    errBox.classList.remove("hidden");
-  } else {
-    errBox.classList.add("hidden");
-  }
-
-  // 6 KPIs
-  $("etlStagedStat").textContent = `${fmtInt(etl.staged_count)} / ${fmtInt(etl.requested_count)}`;
-  $("etlStageRate").textContent = `${fmtNum(etl.stage_seconds, 1)}s (${fmtNum(etl.stage_rate, 1)} films/s)`;
-  $("etlLoadedFilmsStat").textContent = `${fmtInt(etl.loaded_films)} films`;
-  $("etlLoadRate").textContent = `${fmtNum(etl.load_seconds, 1)}s (${fmtNum(etl.load_rate, 1)} films/s)`;
-  $("etlRelatedStat").textContent = `${fmtInt(etl.loaded_actors)} actors / ${fmtInt(etl.loaded_inventory)} inv`;
-  $("etlLinksStat").textContent = `film_actor: ${fmtInt(etl.loaded_film_actors)} | film_cat: ${fmtInt(etl.loaded_film_categories)}`;
-  const pgLatest = etl.pg_latest || {};
-  const pgDelta = etl.pg_delta || {};
-  const act = pgLatest.activity || {};
-  const displayWal = etl.load_wal_bytes ?? pgDelta.wal_bytes ?? 0;
-  const displayFpi = etl.load_wal_fpi ?? pgDelta.wal_fpi;
-  const displayClusterWal = etl.cluster_load_wal_bytes ?? pgDelta.cluster_wal_bytes;
-  const displayWalSource = etl.wal_source === "backend" ? "backend" : pgDelta.wal_source;
-
-  $("etlWalStat").textContent = fmtBytes(displayWal);
-  const etlWalParts = [`${fmtNum((etl.wal_bytes_per_sec || 0) / 1024, 1)} KB/s`];
-  if (displayFpi !== null && displayFpi !== undefined) {
-    etlWalParts.push(`FPI: ${fmtInt(displayFpi)}`);
-  }
-  if (
-    displayWalSource === "backend" &&
-    displayClusterWal !== null &&
-    displayClusterWal !== undefined
-  ) {
-    etlWalParts.push(`Cluster: ${fmtBytes(displayClusterWal)}`);
-  }
-  $("etlWalRateStat").textContent = etlWalParts.join(" | ");
-  $("etlWorkersStat").textContent = fmtInt(etl.active_load_workers ?? 0);
-  $("etlSessionsStat").textContent = `PG catalog: ${act.catalog_workers ?? 0} | lock waits: ${act.lock_waiting ?? 0}`;
-
-  const cacheHit = pgDelta.cache_hit_ratio ?? (pgLatest.database || {}).cache_hit_ratio;
-  $("etlCacheHitStat").textContent = cacheHit !== null && cacheHit !== undefined ? `${fmtNum(cacheHit, 2)}%` : "-";
-  $("etlBlksReadStat").textContent = `Disk reads: ${fmtInt(pgDelta.blks_read ?? 0)} blks`;
-
-  if (etl.hit_api_limit) {
-    $("etlApiLimitHint").textContent = "API result limit reached for the selected year range.";
-  } else if (etl.batch_id) {
-    $("etlApiLimitHint").textContent = `Active/Last Batch #${etl.batch_id} (${etl.source})`;
-  } else {
-    $("etlApiLimitHint").textContent = "Waiting for batch...";
-  }
-
-  // Recent titles chips
-  const recentEl = $("etlRecentTitles");
-  const titles = etl.recent_titles || [];
-  if (titles.length === 0) {
-    recentEl.innerHTML = `<div class="empty">No catalog activity yet.</div>`;
-  } else {
-    recentEl.innerHTML = titles
-      .map(
-        (t) => `<span class="title-chip ${escapeHtml(t.phase)}">[${escapeHtml(t.phase)}] ${escapeHtml(t.title)} (${t.year}) &middot; ${t.rating} &middot; ${t.actors} actors</span>`
-      )
-      .join("");
-  }
-
-  // Live 5-table + staging row breakdown
-  const breakdownBody = $("catRowBreakdownBody");
-  if (etl.staged_count > 0 || etl.total_prod_rows > 0) {
-    breakdownBody.innerHTML = [
-      ["workload_sim.catalog_staging", "Phase 1 (COPY)", etl.staged_count],
-      ["public.actor", "Phase 2 (Dedup Bulk)", etl.loaded_actors],
-      ["public.film", "Phase 2 (Parallel)", etl.loaded_films],
-      ["public.film_actor", "Phase 2 (Parallel)", etl.loaded_film_actors],
-      ["public.film_category", "Phase 2 (Parallel)", etl.loaded_film_categories],
-      ["public.inventory", "Phase 2 (Parallel)", etl.loaded_inventory],
-    ]
-      .map(
-        ([tbl, phase, cnt]) => `<tr>
-          <td><code>${tbl}</code></td>
-          <td>${phase}</td>
-          <td class="num">${fmtInt(cnt)}</td>
-        </tr>`
-      )
-      .join("");
-  }
-
-  // Catalog Postgres Internals table
-  const catTbls = (pgDelta.tables && pgDelta.tables.length > 0) ? pgDelta.tables : (pgLatest.tables || []);
-  const catTblBody = $("catPgTablesBody");
-  if (catTbls.length > 0) {
-    catTblBody.innerHTML = catTbls
-      .map(
-        (t) => `<tr>
-          <td><code>${escapeHtml(t.table_name)}</code></td>
-          <td class="num">${fmtInt(t.seq_scan)}</td>
-          <td class="num">${fmtInt(t.idx_scan)}</td>
-          <td class="num">${fmtInt(t.n_tup_ins)}</td>
-          <td class="num">${fmtInt(t.n_tup_upd)}</td>
-          <td class="num">${fmtInt(t.n_live_tup)}</td>
-          <td class="num">${fmtInt(t.n_dead_tup)}</td>
-          <td class="num">${escapeHtml(t.table_size || "-")}</td>
-        </tr>`
-      )
-      .join("");
-  }
-
-  // Catalog pg_stat_statements
-  const catPgss = pgLatest.pg_stat_statements || {};
-  $("catPgssHint").textContent = catPgss.hint || "";
-  const catPgssBody = $("catPgssBody");
-  if (catPgss.available && catPgss.top_queries && catPgss.top_queries.length > 0) {
-    catPgssBody.innerHTML = catPgss.top_queries
-      .map(
-        (q) => `<tr>
-          <td class="num">${fmtInt(q.calls)}</td>
-          <td class="num">${fmtNum(q.total_exec_ms, 1)}</td>
-          <td class="num">${fmtNum(q.mean_exec_ms, 2)}</td>
-          <td class="num">${fmtInt(q.rows)}</td>
-          <td class="num">${fmtInt(q.shared_blks_hit)} / ${fmtInt(q.shared_blks_read)}</td>
-          <td class="sql-cell">${escapeHtml(q.query)}</td>
-        </tr>`
-      )
-      .join("");
-  } else {
-    catPgssBody.innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(catPgss.hint || "No catalog SQL queries recorded yet.")}</td></tr>`;
-  }
-
-  updateCatalogCharts(etl.series || []);
-
-  // Reload batch history when an ETL job transitions from busy -> idle/completed/failed
-  const wasBusy = prevStatus === "staging" || prevStatus === "loading" || prevStatus === "cancelling";
-  if (wasBusy && !etl.busy) {
-    loadCatalogBatches();
-    loadStatus();
-  }
-}
-
 async function loadCatalogBatches() {
   try {
     const data = await apiFetch("/api/catalog/batches?limit=50");
     state.catalogBatches = data.batches || [];
     state.pendingStagedCount = data.pending_staged_count ?? 0;
+    updateHistorySummaryCards();
+
     $("stagedQueueBadge").textContent = `Pending Staged: ${fmtInt(state.pendingStagedCount)}`;
     $("etlPromoteBtn").disabled =
       state.catalogStatus === "staging" ||
@@ -1067,7 +1647,7 @@ function readCatalogImportForm(autoLoad) {
 }
 
 /* --------------------------------------------------------------------------
- * WebSockets (one dedicated live stream per workload)
+ * WebSockets (live streams for OLTP & Catalog ETL)
  * -------------------------------------------------------------------------- */
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -1102,25 +1682,30 @@ function connectCatalogWebSocket() {
  * Event Wiring
  * -------------------------------------------------------------------------- */
 function wireEvents() {
-  // Topbar screen switcher + browser history
   $("navOltpBtn").addEventListener("click", () => switchScreen("oltpScreen", true));
   $("navCatalogBtn").addEventListener("click", () => switchScreen("catalogScreen", true));
+  $("navHistoryBtn").addEventListener("click", () => switchScreen("historyScreen", true));
   window.addEventListener("popstate", () => {
-    switchScreen(window.location.pathname === "/catalog" ? "catalogScreen" : "oltpScreen", false);
+    switchScreen(screenFromPath(window.location.pathname), false);
   });
 
-  // Scoped tab switching per screen
-  document.querySelectorAll(".tab").forEach((btn) => {
+  // Scoped tab switching for live screens
+  document.querySelectorAll(".tab[data-tab-group]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const group = btn.dataset.tabGroup;
       document.querySelectorAll(`.tab[data-tab-group="${group}"]`).forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(`.tab-panel[data-tab-group="${group}"]`).forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $(btn.dataset.tab).classList.add("active");
-      if (btn.dataset.tab === "historyTab") loadRuns();
-      if (btn.dataset.tab === "catHistoryTab") loadCatalogBatches();
+      if (btn.dataset.tab === "oltpSettingsTab" || btn.dataset.tab === "catSettingsTab") {
+        if (!state.dbSettings) loadDbSettings();
+      }
     });
   });
+
+  // History dataset toggle
+  $("histOltpBtn").addEventListener("click", () => switchHistoryDataset("oltp"));
+  $("histCatBtn").addEventListener("click", () => switchHistoryDataset("catalog"));
 
   $("profileSelect").addEventListener("change", (e) => populateProfileForm(e.target.value));
 
@@ -1285,6 +1870,7 @@ function wireEvents() {
     await loadCatalogBatches();
     const d = await apiFetch("/api/catalog/status").catch(() => null);
     if (d) renderCatalogState(d.etl, d.pending_staged_count, d.tmdb_configured);
+    await loadDbSettings();
   });
 
   $("compareBatchBtn").addEventListener("click", runBatchComparison);
@@ -1294,8 +1880,9 @@ function wireEvents() {
 window.addEventListener("DOMContentLoaded", async () => {
   initCharts();
   wireEvents();
-  switchScreen(window.location.pathname === "/catalog" ? "catalogScreen" : "oltpScreen", false);
+  switchScreen(screenFromPath(window.location.pathname), false);
   await loadStatus();
+  await loadDbSettings();
   await loadRuns();
   await loadCatalogBatches();
   connectWebSocket();

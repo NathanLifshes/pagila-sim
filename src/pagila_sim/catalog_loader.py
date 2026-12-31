@@ -24,9 +24,11 @@ from pagila_sim.config import CatalogImportRequest, CatalogLoadRequest, Settings
 from pagila_sim.db import DatabasePools
 from pagila_sim.schema import count_pending_staged, is_catalog_schema_initialized
 from pagila_sim.telemetry import (
+    BackendIoTracker,
     BackendWalTracker,
     collect_backend_wal,
     collect_catalog_pg_snapshot,
+    collect_db_monitor_snapshot,
     compute_catalog_pg_delta,
     parse_lsn,
 )
@@ -105,10 +107,16 @@ class CatalogETLManager:
         self.pg_before: dict[str, Any] | None = None
         self.pg_latest: dict[str, Any] | None = None
         self.pg_delta: dict[str, Any] = {}
+        self.pg_monitor: dict[str, Any] | None = None
         self.wal_bytes_per_sec: float | None = None
+        self.io_read_bytes_per_sec: float | None = None
+        self.io_write_bytes_per_sec: float | None = None
+        self.evictions_per_sec: float | None = None
+        self._prev_cluster_evictions: int | None = None
         self.active_load_workers: int = 0
         self._job_wal_tracker = BackendWalTracker()
         self._phase2_wal_tracker = BackendWalTracker()
+        self._io_tracker = BackendIoTracker()
         self._phase2_active: bool = False
         self.history_series: deque[dict[str, Any]] = deque(maxlen=180)
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -192,9 +200,14 @@ class CatalogETLManager:
         self.pg_before = None
         self.pg_delta = {}
         self.wal_bytes_per_sec = None
+        self.io_read_bytes_per_sec = None
+        self.io_write_bytes_per_sec = None
+        self.evictions_per_sec = None
+        self._prev_cluster_evictions = None
         self.active_load_workers = 0
         self._job_wal_tracker.reset()
         self._phase2_wal_tracker.reset()
+        self._io_tracker.reset()
         self._phase2_active = False
         self._job_started_monotonic = time.monotonic()
         self._prev_sample_time = self._job_started_monotonic
@@ -378,10 +391,16 @@ class CatalogETLManager:
         try:
             async with self.pools.telemetry_pool.connection() as conn:
                 snap = await collect_catalog_pg_snapshot(conn)
+                mon = await collect_db_monitor_snapshot(conn)
             self.pg_before = snap
             self.pg_latest = snap
+            self.pg_monitor = mon
             self.pg_delta = {}
             self._job_wal_tracker.seed(snap.get("backend_wal"))
+            self._io_tracker.seed(mon.get("backend_io_catalog"))
+            self._prev_cluster_evictions = int(
+                ((mon.get("pg_stat_io") or {}).get("totals") or {}).get("evictions") or 0
+            )
             self._prev_wal_bytes = (snap.get("wal") or {}).get("lsn_bytes")
             self._prev_sample_time = time.monotonic()
         except Exception:
@@ -397,18 +416,28 @@ class CatalogETLManager:
             await asyncio.gather(self._telemetry_task, return_exceptions=True)
             self._telemetry_task = None
         snap = None
+        mon = None
         try:
             await asyncio.sleep(0.03)
             async with self.pools.telemetry_pool.connection() as conn:
                 snap = await collect_catalog_pg_snapshot(conn)
+                mon = await collect_db_monitor_snapshot(conn)
             self.pg_latest = snap
+            self.pg_monitor = mon
         except Exception:
             pass
-        self._record_series_point(snap)
+        self._record_series_point(snap, mon)
         self.wal_bytes_per_sec = 0.0
+        self.io_read_bytes_per_sec = 0.0
+        self.io_write_bytes_per_sec = 0.0
+        self.evictions_per_sec = 0.0
         self._broadcast(self.get_state())
 
-    def _record_series_point(self, snap: dict[str, Any] | None = None) -> None:
+    def _record_series_point(
+        self,
+        snap: dict[str, Any] | None = None,
+        mon: dict[str, Any] | None = None,
+    ) -> None:
         now = time.monotonic()
         elapsed = max(0.0, now - self._job_started_monotonic)
         dt = max(0.1, now - self._prev_sample_time) if self._prev_sample_time else 1.0
@@ -440,10 +469,29 @@ class CatalogETLManager:
                 backend_wal_totals=self._job_wal_tracker.totals(),
             )
 
+        if mon is not None:
+            backend_io = mon.get("backend_io_catalog")
+            if backend_io and backend_io.get("available"):
+                tick_io = self._io_tracker.update(backend_io)
+                self.io_read_bytes_per_sec = round(float(tick_io["read_bytes"]) / dt, 1)
+                self.io_write_bytes_per_sec = round(float(tick_io["write_bytes"]) / dt, 1)
+            cur_evict = int(
+                ((mon.get("pg_stat_io") or {}).get("totals") or {}).get("evictions") or 0
+            )
+            if self._prev_cluster_evictions is not None:
+                self.evictions_per_sec = round(
+                    max(0, cur_evict - self._prev_cluster_evictions) / dt, 2
+                )
+            self._prev_cluster_evictions = cur_evict
+
         self._prev_sample_time = now
         self._prev_staged = self.staged_count
         self._prev_loaded_films = self.loaded_films
         self._prev_total_rows = total_rows
+
+        sess_sum = (mon or self.pg_monitor or {}).get("sessions_summary") or {}
+        io_read_kb_s = round((self.io_read_bytes_per_sec or 0.0) / 1024.0, 1)
+        io_write_kb_s = round((self.io_write_bytes_per_sec or 0.0) / 1024.0, 1)
 
         self.history_series.append(
             {
@@ -452,6 +500,12 @@ class CatalogETLManager:
                 "load_films_s": round(delta_films / dt, 1),
                 "rows_per_sec": round(delta_rows / dt, 1),
                 "wal_kb_s": round((self.wal_bytes_per_sec or 0.0) / 1024.0, 1),
+                "io_read_kb_s": io_read_kb_s,
+                "io_write_kb_s": io_write_kb_s,
+                "io_total_kb_s": round(io_read_kb_s + io_write_kb_s, 1),
+                "waiting_sessions": int(sess_sum.get("waiting") or 0),
+                "blocked_sessions": int(sess_sum.get("blocked") or 0),
+                "evictions_per_sec": round(self.evictions_per_sec or 0.0, 2),
                 "catalog_workers": self.active_load_workers,
                 "staged_count": self.staged_count,
                 "loaded_films": self.loaded_films,
@@ -462,14 +516,17 @@ class CatalogETLManager:
         try:
             while not self._telemetry_stop.is_set():
                 snap = None
+                mon = None
                 try:
                     async with self.pools.telemetry_pool.connection() as conn:
                         snap = await collect_catalog_pg_snapshot(conn)
+                        mon = await collect_db_monitor_snapshot(conn)
                     self.pg_latest = snap
+                    self.pg_monitor = mon
                 except Exception:
                     pass
 
-                self._record_series_point(snap)
+                self._record_series_point(snap, mon)
                 self._broadcast(self.get_state())
 
                 try:
@@ -1053,7 +1110,12 @@ class CatalogETLManager:
             "total_prod_rows": self._total_prod_rows(),
             "active_load_workers": self.active_load_workers,
             "wal_bytes_per_sec": self.wal_bytes_per_sec,
+            "io_read_bytes_per_sec": self.io_read_bytes_per_sec,
+            "io_write_bytes_per_sec": self.io_write_bytes_per_sec,
+            "evictions_per_sec": self.evictions_per_sec,
             "pg_latest": self.pg_latest,
             "pg_delta": self.pg_delta,
+            "pg_monitor": self.pg_monitor,
+            "backend_io_totals": self._io_tracker.totals(),
             "series": list(self.history_series),
         }
