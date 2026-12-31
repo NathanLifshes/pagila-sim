@@ -109,6 +109,14 @@ def create_app(
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+    @app.middleware("http")
+    async def disable_stale_ui_cache(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/static/") or path in ("/", "/catalog", "/history"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")

@@ -91,6 +91,8 @@ class WorkloadEngine:
         self.io_write_bytes_per_sec: float | None = None
         self.evictions_per_sec: float | None = None
         self._prev_cluster_evictions: int | None = None
+        self._ckpt_req_before: int | None = None
+        self.ckpt_requested_delta: int = 0
         self._wal_tracker = BackendWalTracker()
         self._io_tracker = BackendIoTracker()
         self.history_series: deque[dict[str, Any]] = deque(maxlen=180)
@@ -154,6 +156,8 @@ class WorkloadEngine:
             self.io_write_bytes_per_sec = None
             self.evictions_per_sec = None
             self._prev_cluster_evictions = None
+            self._ckpt_req_before = None
+            self.ckpt_requested_delta = 0
 
             self._stop_event.clear()
             self._resume_event.set()
@@ -174,6 +178,9 @@ class WorkloadEngine:
                     )
                     or 0
                 )
+                cp_init = self.pg_monitor.get("checkpointer") or {}
+                if cp_init.get("available"):
+                    self._ckpt_req_before = int(cp_init.get("num_requested") or 0)
                 self._prev_wal_bytes = (self.pg_before.get("wal") or {}).get("lsn_bytes")
                 self._prev_wal_time = time.monotonic()
 
@@ -239,6 +246,11 @@ class WorkloadEngine:
                     self._wal_tracker.update(pg_after.get("backend_wal"))
                     mon_after = await collect_db_monitor_snapshot(conn)
                     self._io_tracker.update(mon_after.get("backend_io_oltp"))
+                    cp_after = mon_after.get("checkpointer") or {}
+                    if cp_after.get("available") and self._ckpt_req_before is not None:
+                        self.ckpt_requested_delta = max(
+                            0, int(cp_after.get("num_requested") or 0) - self._ckpt_req_before
+                        )
                     self.pg_monitor = mon_after
                     pg_delta = compute_pg_delta(
                         self.pg_before,
@@ -535,6 +547,11 @@ class WorkloadEngine:
                                 max(0, cur_evict - self._prev_cluster_evictions) / dt, 2
                             )
                         self._prev_cluster_evictions = cur_evict
+                        cp_cur = mon.get("checkpointer") or {}
+                        if cp_cur.get("available") and self._ckpt_req_before is not None:
+                            self.ckpt_requested_delta = max(
+                                0, int(cp_cur.get("num_requested") or 0) - self._ckpt_req_before
+                            )
                         self.pg_monitor = mon
 
                         # Periodically flush large artifact buffers to bound RAM
@@ -629,5 +646,6 @@ class WorkloadEngine:
             "io_read_bytes_per_sec": self.io_read_bytes_per_sec,
             "io_write_bytes_per_sec": self.io_write_bytes_per_sec,
             "evictions_per_sec": self.evictions_per_sec,
+            "ckpt_requested_delta": self.ckpt_requested_delta,
             "series": list(self.history_series),
         }

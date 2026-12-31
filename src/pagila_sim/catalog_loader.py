@@ -113,6 +113,8 @@ class CatalogETLManager:
         self.io_write_bytes_per_sec: float | None = None
         self.evictions_per_sec: float | None = None
         self._prev_cluster_evictions: int | None = None
+        self._ckpt_req_before: int | None = None
+        self.ckpt_requested_delta: int = 0
         self.active_load_workers: int = 0
         self._job_wal_tracker = BackendWalTracker()
         self._phase2_wal_tracker = BackendWalTracker()
@@ -204,6 +206,8 @@ class CatalogETLManager:
         self.io_write_bytes_per_sec = None
         self.evictions_per_sec = None
         self._prev_cluster_evictions = None
+        self._ckpt_req_before = None
+        self.ckpt_requested_delta = 0
         self.active_load_workers = 0
         self._job_wal_tracker.reset()
         self._phase2_wal_tracker.reset()
@@ -401,6 +405,9 @@ class CatalogETLManager:
             self._prev_cluster_evictions = int(
                 ((mon.get("pg_stat_io") or {}).get("totals") or {}).get("evictions") or 0
             )
+            cp_init = mon.get("checkpointer") or {}
+            if cp_init.get("available"):
+                self._ckpt_req_before = int(cp_init.get("num_requested") or 0)
             self._prev_wal_bytes = (snap.get("wal") or {}).get("lsn_bytes")
             self._prev_sample_time = time.monotonic()
         except Exception:
@@ -483,6 +490,11 @@ class CatalogETLManager:
                     max(0, cur_evict - self._prev_cluster_evictions) / dt, 2
                 )
             self._prev_cluster_evictions = cur_evict
+            cp_cur = mon.get("checkpointer") or {}
+            if cp_cur.get("available") and self._ckpt_req_before is not None:
+                self.ckpt_requested_delta = max(
+                    0, int(cp_cur.get("num_requested") or 0) - self._ckpt_req_before
+                )
 
         self._prev_sample_time = now
         self._prev_staged = self.staged_count
@@ -1113,6 +1125,7 @@ class CatalogETLManager:
             "io_read_bytes_per_sec": self.io_read_bytes_per_sec,
             "io_write_bytes_per_sec": self.io_write_bytes_per_sec,
             "evictions_per_sec": self.evictions_per_sec,
+            "ckpt_requested_delta": self.ckpt_requested_delta,
             "pg_latest": self.pg_latest,
             "pg_delta": self.pg_delta,
             "pg_monitor": self.pg_monitor,

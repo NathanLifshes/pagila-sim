@@ -259,6 +259,11 @@ def test_routes_and_db_monitor_settings_endpoints() -> None:
             res = client.get(path)
             assert res.status_code == 200
             assert "History &amp; Compare" in res.text
+            assert res.headers.get("cache-control") == "no-cache"
+
+        res_js = client.get("/static/app.js")
+        assert res_js.status_code == 200
+        assert res_js.headers.get("cache-control") == "no-cache"
 
         with patch("pagila_sim.web.app.collect_db_monitor_snapshot", new=AsyncMock(return_value=fake_monitor)):
             res_mon = client.get("/api/db/monitor")

@@ -50,6 +50,15 @@ function fmtBytes(bytes) {
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+function fmtDurationMs(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "-";
+  const val = Number(ms);
+  if (val < 1000) return `${val.toFixed(1)} ms`;
+  if (val < 60_000) return `${(val / 1000).toFixed(2)} s`;
+  if (val < 3_600_000) return `${(val / 60_000).toFixed(1)} min`;
+  return `${(val / 3_600_000).toFixed(2)} h`;
+}
+
 function escapeHtml(text) {
   return String(text ?? "")
     .replaceAll("&", "&amp;")
@@ -464,7 +473,7 @@ function updateCatalogCharts(series) {
 /* --------------------------------------------------------------------------
  * Shared PostgreSQL 18 Deep DBA Monitor Renderers (both live screens)
  * -------------------------------------------------------------------------- */
-function renderMonitorTabs(prefix, monitor, backendIoTotals, workloadApp) {
+function renderMonitorTabs(prefix, monitor, backendIoTotals, workloadApp, ckptRequestedDelta = 0) {
   if (!monitor) return;
   const waitsEl = $(`${prefix}WaitsContent`);
   const ioEl = $(`${prefix}IoContent`);
@@ -482,15 +491,27 @@ function renderMonitorTabs(prefix, monitor, backendIoTotals, workloadApp) {
   const bc = monitor.buffercache || {};
   const pgIo = monitor.pg_stat_io || {};
 
+  const cpTimed = Number(cp.num_timed || 0);
+  const cpReq = Number(cp.num_requested || 0);
+  const cpTotal = cpTimed + cpReq;
+  const cpReqPct = cpTotal > 0 ? (cpReq / cpTotal) * 100 : 0;
+  const cpDelta = Number(ckptRequestedDelta || 0);
+  const cpWarn = cp.available && (cpDelta > 0 || cpReqPct >= 10);
+  const cpBadgeText = cpDelta > 0
+    ? `+${fmtInt(cpDelta)} req in run`
+    : cpReqPct >= 10
+      ? `${fmtNum(cpReqPct, 1)}% requested`
+      : `Healthy (${fmtNum(cpReqPct, 1)}% req)`;
+
   // Update tab alert badges
   setTabBadge(
     `${prefix}WaitsBadge`,
     chains.length > 0 ? `${chains.length} blk` : "",
-    chains.length > 0 ? "" : ""
+    ""
   );
   setTabBadge(
     `${prefix}IoBadge`,
-    cp.available && Number(cp.num_requested || 0) > 0 ? "req ckpt" : "",
+    cpWarn ? "req ckpt" : "",
     "warn"
   );
   setTabBadge(
@@ -651,16 +672,16 @@ function renderMonitorTabs(prefix, monitor, backendIoTotals, workloadApp) {
       <div class="monitor-box">
         <div class="monitor-box-head">
           <h4>Checkpointer (pg_stat_checkpointer)</h4>
-          <span class="pill ${Number(cp.num_requested || 0) > 0 ? "pill-warn" : "pill-ok"}">${Number(cp.num_requested || 0) > 0 ? "Requested spikes" : "Timed"}</span>
+          <span class="pill ${cpWarn ? "pill-warn" : "pill-ok"}">${cpBadgeText}</span>
         </div>
         ${
           cp.available
             ? `<div class="mini-metrics">
-                <div class="mini-metric"><div class="mini-metric-label">num_timed</div><div class="mini-metric-val">${fmtInt(cp.num_timed)}</div></div>
-                <div class="mini-metric"><div class="mini-metric-label">num_requested</div><div class="mini-metric-val ${Number(cp.num_requested) > 0 ? "warn" : ""}">${fmtInt(cp.num_requested)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">num_timed</div><div class="mini-metric-val">${fmtInt(cpTimed)}</div></div>
+                <div class="mini-metric"><div class="mini-metric-label">num_requested</div><div class="mini-metric-val ${cpWarn ? "warn" : ""}">${fmtInt(cpReq)}</div></div>
                 <div class="mini-metric"><div class="mini-metric-label">buffers_written</div><div class="mini-metric-val">${fmtInt(cp.buffers_written)}</div></div>
-                <div class="mini-metric"><div class="mini-metric-label">write_time</div><div class="mini-metric-val">${fmtNum(cp.write_time_ms, 1)} ms</div></div>
-                <div class="mini-metric"><div class="mini-metric-label">sync_time</div><div class="mini-metric-val">${fmtNum(cp.sync_time_ms, 1)} ms</div></div>
+                <div class="mini-metric" title="${fmtNum(cp.write_time_ms, 1)} ms"><div class="mini-metric-label">write_time</div><div class="mini-metric-val">${fmtDurationMs(cp.write_time_ms)}</div></div>
+                <div class="mini-metric" title="${fmtNum(cp.sync_time_ms, 1)} ms"><div class="mini-metric-label">sync_time</div><div class="mini-metric-val">${fmtDurationMs(cp.sync_time_ms)}</div></div>
                 <div class="mini-metric"><div class="mini-metric-label">slru_written</div><div class="mini-metric-val">${fmtInt(cp.slru_written)}</div></div>
               </div>`
             : `<div class="hint">${escapeHtml(cp.error || "pg_stat_checkpointer unavailable")}</div>`
@@ -1128,7 +1149,13 @@ function renderEngineState(engine) {
   if (mon) {
     state.latestOltpMonitor = mon;
     state.latestOltpBackendIo = engine.backend_io_totals || null;
-    renderMonitorTabs("oltp", mon, state.latestOltpBackendIo, "pagila-sim:worker");
+    renderMonitorTabs(
+      "oltp",
+      mon,
+      state.latestOltpBackendIo,
+      "pagila-sim:worker",
+      engine.ckpt_requested_delta || 0
+    );
   }
 
   updateCharts(engine.series || []);
@@ -1360,7 +1387,13 @@ function renderCatalogState(etl, pendingStagedCount, tmdbConfigured) {
   if (mon) {
     state.latestCatMonitor = mon;
     state.latestCatBackendIo = etl.backend_io_totals || null;
-    renderMonitorTabs("cat", mon, state.latestCatBackendIo, "pagila-sim:catalog");
+    renderMonitorTabs(
+      "cat",
+      mon,
+      state.latestCatBackendIo,
+      "pagila-sim:catalog",
+      etl.ckpt_requested_delta || 0
+    );
   }
 
   updateCatalogCharts(etl.series || []);
